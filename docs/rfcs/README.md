@@ -4,7 +4,7 @@ Staged design proposals and architecture map for `aircheck`. Everyday present-te
 
 ## Current Epic: Ground-Truth Metadata Corpus
 
-- **RFC 0001 (`proposal → accepted`):** [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) — settle the capture sources, pixel-free event schema, storage layout, and tuner-politeness contract so we can record weeks of real ATSC 1.0 broadcast metadata before designing downstream truth rules or DVR drop-ins.
+- **RFC 0001 (`accepted → available`):** [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) — verify HDHomeRun port `65001` unlocked preemption empirically, then build the four-crate Rust workspace (`aircheck-wire`, `aircheck-corpus`, `aircheck-tuner`, `aircheck-cli`) with full typed ATSC 1.0 decoders developed iteratively against real broadcast captures.
 
 ## Next Epic
 

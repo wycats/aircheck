@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: accepted
 ---
 
 # RFC: Metadata Corpus Collector
@@ -213,17 +213,37 @@ Display-ordered `cc_type == 3` (DTVCC packet start) and `cc_type == 2` (continua
 
 ### Polite secondary-tuner contract
 
-Live capture is designed to coexist peacefully with an existing household DVR sharing the same network tuner.
+Live capture must uphold two simultaneous invariants on a shared household tuner:
 
-Before tuning, `aircheck-tuner` inspects `/status.json` over read-only HTTP to determine total tuner count and currently active streams. It never issues native port `65001` `lockkey` acquisitions that would prevent other LAN clients from managing tuners.
+1. **Never block primary TV or DVR recordings:** background metadata capture must never cause a live TV tune or scheduled DVR recording to fail with `503 Service Unavailable`.
+2. **Stay live during single-tuner recordings:** on a dual-tuner device, background capture must continue observing the RF carrier while the primary DVR records a single show (the exact broadcast window where live PSIP drift, sports overruns, and preemptions occur).
 
-The `--min-free-tuners` option specifies how many tuners must remain free *in addition* to `aircheck`'s own capture stream. When `--min-free-tuners 1` is configured on a dual-tuner device, `aircheck` captures only while both tuners are otherwise idle. As soon as periodic `/status.json` polling observes the primary DVR claiming the other tuner, `aircheck` closes its capture stream immediately, records `SessionEnded { reason: YieldedToPrimaryDvr }`, and enters jittered exponential backoff (capped at 60 seconds) until the reserve is restored.
+Because SiliconDust HTTP `:5004/auto/` endpoints hold an internal `http` lock until closed, a naive HTTP-only reserve rule (`--min-free-tuners 1`) violates invariant (2) by shutting `aircheck` off the moment the primary DVR starts recording, while `--min-free-tuners 0` over HTTP violates invariant (1) if a second simultaneous DVR stream arrives.
 
-On SiliconDust HDHomeRun tuners, an active HTTP `/auto/ch<rf>` stream holds an internal `http` lock until closed. If an operator explicitly runs with `--min-free-tuners 0` on a dual-tuner device while the primary DVR already holds tuner 0, a second simultaneous HTTP request from the primary DVR would receive `503 Service Unavailable` unless `aircheck` stops beforehand. Accordingly, `--min-free-tuners 0` is paired with bounded capture windows (`--duration`) and clean shutdown signals (`SIGINT`/`SIGTERM`), and the tradeoff between HTTP `/auto/` locking and unlocked native port `65001` streaming is tracked directly in `Unresolved Questions`. On HTTP `503`, connection reset, or tuner unavailability, `aircheck` records the discontinuity or session end and backs off cleanly rather than flooding the tuner with rapid retries.
+Accordingly, `aircheck-tuner` commits to those two invariants as its contract:
 
-### Explicit non-goals
+- **Default unattended live capture** uses native SiliconDust **port `65001` unlocked UDP/RTP streaming** (no `lockkey`) paired with selective hardware PID filtering (keeping target subchannel video/audio PIDs plus `PID 0x1FFB` and guide PIDs while dropping unused sibling subchannels and `0x1FFF` null packets to reduce LAN/Wi-Fi load), verified empirically against real HDHomeRun firmware as the opening Stage 2 check.
+- **Explicit bounded / one-shot captures** may still use HTTP `:5004/auto/ch<rf>` or `/auto/v<major>.<minor>`, recording any contention, stream interruption, or preemption honestly via `SessionEnded { reason: ... }` and jittered exponential backoff (capped at 60 seconds).
+- `aircheck` never acquires a `lockkey` and never steals a tuner locked by another client.
 
-RFC 0001 deliberately excludes downstream interpretation and DVR mutation so the collector remains small, neutral, and trustworthy. Broadcast-truth classification (identifying live sports overruns, local news preemptions, or commercial boundaries), EDL or commercial-marker generation, positioned WebVTT/ASS subtitle rendering, MPEG-2 video macroblock or DC-coefficient decoding, transparent HDHomeRun proxying, and encrypted ATSC 3.0 DRM streams are all out of scope here. Those capabilities live in Stage 0 proposals under [`docs/rfcs/ideas/`](README.md) and will be promoted once real corpora ground their designs.
+### On-disk storage seam (two-way door) & privacy boundary
+
+Storage sits behind a clean `CorpusSink` / `CorpusReader` trait in `aircheck-corpus` so the on-disk format stays an explicit **two-way door** while we gather real event sizes and query workloads.
+
+- **Initial Stage 2 sink:** A minimal session directory containing `session.json` alongside an append-only compressed JSONL stream (`events.jsonl.zst`, flushed in bounded frames so power loss loses at most a trailing incomplete line). Each line serializes one `CorpusRecord` carrying both typed decoded fields and compact raw wire bytes.
+- **Reversible by design:** Because `aircheck-wire` is sans-I/O and every `CorpusRecord` is self-describing, evaluating alternatives (SQLite WAL, Parquet/Arrow, or compact binary framing) once real multi-day corpora exist requires only adding another `CorpusSink` implementation—no wire-parser rewrites.
+- **Steady-state heartbeats & GOP safety cap:** `PsipStt` anchors are emitted periodically (default every 60 seconds), an explicit staleness/absence marker is emitted if an active `XDS` stream goes silent for >30 seconds (distinguishing unchanged ratings from signal loss), and any MPEG-2 video PID buffering more than 64 pictures without a GOP/Sequence header or `temporal_reference` reset flushes immediately with a `Discontinuity` event.
+- **Public repository hygiene:** Raw captured corpora (`corpus/`, `captures/`, `*.jsonl*`, `*.ts`, `*.mpg`) stay strictly local and gitignored. Unit and regression tests committed to `aircheck` use minimal synthetic or constructed binary wire fixtures only, keeping copyrighted broadcast transcripts and local station/household details out of the public repository.
+
+### Strictly wire-pure scope & explicit non-goals
+
+RFC 0001 observes **only the ATSC 1.0 transport stream** (`ingest` offline MPEG-TS files and `capture` live RF). External cloud EPG snapshots (Gracenote/XMLTV) stay intentionally outside RFC 0001 so `aircheck` remains a clean broadcast wire instrument; if paired cloud-vs-PSIP archiving earns its own contract later, it will be proposed as a separate RFC.
+
+Likewise, downstream interpretation and DVR mutation stay out of scope here: broadcast-truth classification (identifying live sports overruns, local news preemptions, or commercial boundaries), EDL or commercial-marker generation, positioned WebVTT/ASS subtitle rendering, MPEG-2 video macroblock or DC-coefficient decoding, transparent HDHomeRun proxying, and encrypted ATSC 3.0 DRM streams all remain in Stage 0 proposals under [`docs/rfcs/ideas/`](README.md) until real corpora ground their designs.
+
+### Iterative empirical delivery in Stage 2
+
+RFC 0001 targets the **full typed wire decoder baseline** listed in the Event Taxonomy above (`PAT`/`PMT` `0x87`, full PSIP `STT`/`TVCT`/`MGT`/`EIT`/`ETT`, `SCTE-35`, MPEG-2 GOP-reordered EIA-608/XDS, CEA-708 `DefineWindow`, `DTG1` AFD, and 12-byte AC-3 syncframe headers). Rather than deferring capture until every decoder is finished—or deferring decoders indefinitely—Stage 2 develops the full typed decoder suite **concurrently with real capture**: raw wire payloads are preserved from the first capture so each newly landed decoder is immediately validated and sharpened against real broadcast timelines via offline replay.
 
 ## Drawbacks
 
@@ -269,37 +289,17 @@ Finally, European DVR ecosystems (such as MythTV and Tvheadend using DVB `EITp/f
 
 ## Unresolved Questions
 
-### Before Stage 2 (Load-Bearing Design Decisions)
+*(Pre-Stage-2 scope decisions—the unlocked port `65001` tuner-politeness contract, full iterative typed decoding alongside capture, and keeping RFC 0001 strictly ATSC-wire-pure without external EPG ingestion—were settled during Design Steering on 2026-12-29. Unlocked port `65001` preemption and hardware PID filtering were empirically verified in [docs/per/0001-tuner-65001-spike.md](../per/0001-tuner-65001-spike.md), including the critical cleanup invariant: only clear `/tunerN/target` on shutdown if it still matches `aircheck`'s own UDP endpoint.)*
 
-#### Canonical corpus storage format
+### During Stage 2 / Stage 3 (Reversible Two-Way Doors & Empirical Calibration)
 
-The choice of on-disk format shapes crash resilience during long unattended captures, schema evolution as new wire signals are decoded, and how easily both Rust code and ad-hoc analysis tools can query multi-week corpora. Three candidate layouts stand out:
+#### Canonical long-term storage format (two-way door)
 
-1. **Append-only compressed JSONL (`.jsonl.zst` with zstd seekable frames or per-hour/per-session segments):** trivial streaming writes, resilient to mid-capture power loss when flushed at frame boundaries, directly inspectable with `jq` and DuckDB, and forgiving of additive event fields, at the cost of linear scans unless segmented or indexed.
-2. **SQLite database (`.sqlite` in WAL mode):** single-file storage with atomic commits and instant indexed range queries across PIDs, virtual channels, and timestamps, at the cost of heavier schema migrations and less convenient streaming diffs or raw line inspection.
-3. **Compressed JSONL as the canonical append-only log, with an optional rebuildable SQLite query index:** treats the append-only event log (plus a small `session.json` manifest) as ground truth and lets analysis commands materialize a derived SQLite database whenever indexed joins are needed.
+We intentionally treat `events.jsonl.zst` as a low-friction initial `CorpusSink` rather than a permanent storage commitment. Once multi-day corpora exist, compare real file sizes, crash recovery, schema-evolution friction, and interactive query ergonomics across compressed JSONL, SQLite (WAL), Parquet/Arrow, and compact binary framing before freezing storage in canon at `2→3`.
 
-We should settle which of these three is the canonical on-disk contract before Stage 2 implementation begins.
+#### Zstd frame flush cadence and replay CLI ergonomics
 
-#### Live tuner acquisition: HTTP full-mux vs. native port `65001` PID filtering
-
-Stage 2 needs to decide whether live capture starts exclusively with HDHomeRun's HTTP `/auto/ch<rf>` endpoint or also implements SiliconDust's native TCP/UDP port `65001` control protocol early. HTTP `/auto/ch<rf>` is simple, requires zero custom binary protocol code, and lets Rust inspect every PID on the multiplex before discarding video and audio payloads. However, it pulls the full ~19.39 Mbps transport stream across the LAN (a meaningful burden over Wi-Fi bridges) and holds an internal `http` lock that prevents a household's primary DVR from preempting the tuner if `--min-free-tuners 0` is used.
-
-Implementing native port `65001` control exposes two separate advantages and one important ATSC 1.0 boundary. First, it provides native demodulator error counters via `/tunerN/debug` and allows unlocked UDP/RTP streaming that a primary DVR can preempt cleanly without hitting HTTP `503`. Second, hardware PID filtering (`/tunerN/filter`) can trim LAN traffic selectively, though the savings depend on which signals a session needs: filtering down to `PAT`, `PMT`, `PSIP`, `EIT`/`ETT`, and audio PIDs cuts bandwidth to roughly 1 Mbps, but drops `GA94` (`XDS`, EIA-608, CEA-708) and `DTG1` because those ride inside MPEG-2 video PIDs. Filtering to one target subchannel's video and audio PIDs plus `PID 0x1FFB` and guide PIDs preserves both PSIP and `GA94` for that channel while dropping sibling subchannels and `0x1FFF` null packets, whereas full-carrier `GA94` collection still requires receiving every active video PID. We need to decide whether port `65001` belongs in Stage 2 or waits for a follow-up increment once HTTP capture is running.
-
-#### Optional external EPG snapshot ingestion
-
-OTA PSIP `EIT`/`ETT` tables give accurate local start times and runtimes but generally omit `Season`/`Episode` identifiers and `New` vs. rerun tags that cloud EPG feeds (such as XMLTV exports) provide. We need to decide whether RFC 0001 should accept an optional periodic EPG snapshot (for example, an XMLTV file or generic JSON sidecar recorded as `ExternalEpgSnapshot` events inside the same corpus timeline) so OTA PSIP vs. cloud EPG drift can be analyzed in one self-contained archive, or keep external guide data strictly outside the collector and correlate externally by UTC timestamp and virtual channel.
-
-### During Stage 2 (Implementation Details)
-
-#### GOP reorder buffer cap under severe RF corruption
-
-Under weak RF reception, dropped packets can erase MPEG-2 GOP (`00 00 01 B8`) and Sequence (`00 00 01 B3`) headers, leaving the picture reorder buffer open indefinitely if it waits solely for the next header. Stage 2 implementation should settle the exact upper bound on buffered pictures per video PID (for example, flushing and emitting a `Discontinuity` if more than 64 pictures accumulate without a header or `temporal_reference` reset) so memory and latency stay strictly bounded without clipping valid long GOPs.
-
-#### Deduplication and heartbeat cadence for steady-state signals
-
-Emitting `XDS`, `PMT 0x87`, `DTG1`, and AC-3 headers strictly on state change keeps corpora tiny, yet makes it hard to distinguish "the station stopped transmitting `XDS` altogether" from "the rating stayed `TV-G` for 25 minutes." Stage 2 should pick concrete heartbeat or absence-timeout intervals per signal family (for instance, emitting a lightweight presence/staleness marker if an active `XDS` stream goes silent for N seconds, and anchoring `PsipStt` periodically) so downstream analyzers can tell unchanged state from signal loss without bloating daily storage.
+Settle the exact flush cadence (e.g., per N events or every 30 seconds) and `aircheck replay` CLI ergonomics so evolving decoders can deterministically re-project archived sessions during Stage 2 development.
 
 ### In Stage 3 (Real-Use Observation)
 
