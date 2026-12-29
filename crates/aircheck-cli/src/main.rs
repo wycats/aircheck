@@ -112,6 +112,23 @@ enum Commands {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
+    /// Render a readable chronological timeline of structural events and caption cues (in seconds from start).
+    Timeline {
+        /// Corpus session directory containing session.json + events.jsonl.zst.
+        dir: PathBuf,
+        /// Optional start time in seconds from first stream PTS.
+        #[arg(long)]
+        from_sec: Option<f64>,
+        /// Optional end time in seconds from first stream PTS.
+        #[arg(long)]
+        to_sec: Option<f64>,
+        /// Optional MPEG program number filter.
+        #[arg(long)]
+        program: Option<u16>,
+        /// Include CEA-708 DefineWindow and discontinuity lines in addition to structural + caption cues.
+        #[arg(long, default_value_t = false)]
+        verbose: bool,
+    },
 }
 
 fn now_utc_ms() -> i64 {
@@ -932,6 +949,237 @@ fn run_replay(src: PathBuf, out: PathBuf) -> io::Result<()> {
     Ok(())
 }
 
+fn fmt_mmss(secs: f64) -> String {
+    let total = secs.max(0.0);
+    let mins = (total / 60.0).floor() as u64;
+    let rem = total - (mins as f64 * 60.0);
+    format!("{mins:02}:{rem:05.2}")
+}
+
+fn run_timeline(
+    dir: PathBuf,
+    from_sec: Option<f64>,
+    to_sec: Option<f64>,
+    program_filter: Option<u16>,
+    verbose: bool,
+) -> io::Result<()> {
+    let records = read_records(&dir)?;
+
+    // Establish baseline PTS (first observed PTS for the target program, or first overall).
+    let base_pts = records
+        .iter()
+        .filter(|r| program_filter.is_none() || r.program == program_filter)
+        .find_map(|r| r.stream_time.pts_90khz);
+
+    let rel_sec = |pts: Option<u64>| -> Option<f64> {
+        let (Some(b), Some(p)) = (base_pts, pts) else {
+            return None;
+        };
+        // Handle 33-bit 90 kHz MPEG-TS PTS wrap cleanly.
+        let diff = p.wrapping_sub(b) & 0x1_FFFF_FFFF;
+        Some(diff as f64 / 90_000.0)
+    };
+
+    let mut cur_608_text = String::new();
+    let mut cur_608_mode = String::from("?");
+    let mut cur_608_row: Option<u8> = None;
+    let mut cur_608_indent: Option<u8> = None;
+    let mut cur_608_start: Option<f64> = None;
+    let mut last_708_win: Option<(u8, u8, u8)> = None;
+
+    let flush_cue = |text: &mut String,
+                     start: &mut Option<f64>,
+                     mode: &str,
+                     row: Option<u8>,
+                     indent: Option<u8>,
+                     from: Option<f64>,
+                     to: Option<f64>| {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let t = start.unwrap_or(0.0);
+            let in_win = from.is_none_or(|f| t >= f) && to.is_none_or(|e| t <= e);
+            if in_win {
+                println!(
+                    "{:>8} ({:>6.1}s)  608 [{mode:<9} r={:<2} i={:<2}]  \"{}\"",
+                    fmt_mmss(t),
+                    t,
+                    row.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
+                    indent.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
+                    trimmed
+                );
+            }
+        }
+        text.clear();
+        *start = None;
+    };
+
+    for rec in &records {
+        if let Some(pf) = program_filter {
+            if rec.program.is_some() && rec.program != Some(pf) {
+                continue;
+            }
+        }
+        let t_opt = rel_sec(rec.stream_time.pts_90khz);
+        let in_window = |t: Option<f64>| -> bool {
+            match t {
+                Some(v) => from_sec.is_none_or(|f| v >= f) && to_sec.is_none_or(|e| v <= e),
+                None => from_sec.is_none(),
+            }
+        };
+
+        match &rec.event {
+            CorpusEvent::Wire(WireEvent::PmtChanged { table, .. }) => {
+                if in_window(t_opt) {
+                    flush_cue(&mut cur_608_text, &mut cur_608_start, &cur_608_mode, cur_608_row, cur_608_indent, from_sec, to_sec);
+                    let adv: Vec<String> = table
+                        .advisories
+                        .iter()
+                        .filter_map(|a| a.description.clone())
+                        .collect();
+                    let t = t_opt.unwrap_or(0.0);
+                    println!(
+                        "{:>8} ({:>6.1}s)  PMT  prog={} v={} advisory={}",
+                        fmt_mmss(t),
+                        t,
+                        table.program_number,
+                        table.version_number,
+                        if adv.is_empty() { "ABSENT".to_string() } else { adv.join(",") }
+                    );
+                }
+            }
+            CorpusEvent::Wire(WireEvent::XdsPacket(pkt)) => {
+                if in_window(t_opt) {
+                    flush_cue(&mut cur_608_text, &mut cur_608_start, &cur_608_mode, cur_608_row, cur_608_indent, from_sec, to_sec);
+                    let t = t_opt.unwrap_or(0.0);
+                    println!(
+                        "{:>8} ({:>6.1}s)  XDS  {:02x}:{:02x} ok={} {:?} raw={:02x?}",
+                        fmt_mmss(t),
+                        t,
+                        pkt.class,
+                        pkt.packet_type,
+                        pkt.checksum_valid,
+                        pkt.decoded,
+                        pkt.raw
+                    );
+                }
+            }
+            CorpusEvent::Wire(WireEvent::Ac3HeaderChanged { header, .. }) => {
+                if in_window(t_opt) {
+                    let t = t_opt.unwrap_or(0.0);
+                    println!(
+                        "{:>8} ({:>6.1}s)  AC3  pid={:#06x} {} {:?}kbps dialnorm=-{}",
+                        fmt_mmss(t),
+                        t,
+                        rec.pid.unwrap_or(0),
+                        header.layout,
+                        header.bitrate_kbps,
+                        header.dialnorm
+                    );
+                }
+            }
+            CorpusEvent::Wire(WireEvent::AfdChanged {
+                active_format_flag,
+                active_format,
+                ..
+            }) => {
+                if in_window(t_opt) {
+                    let t = t_opt.unwrap_or(0.0);
+                    println!(
+                        "{:>8} ({:>6.1}s)  AFD  flag={active_format_flag} code={active_format:?}",
+                        fmt_mmss(t),
+                        t
+                    );
+                }
+            }
+            CorpusEvent::Wire(WireEvent::Cea608Frame(frame)) => {
+                for op in &frame.ops {
+                    match op {
+                        Cea608Op::Mode { mode } => {
+                            let new_mode = format!("{mode:?}");
+                            if new_mode != cur_608_mode {
+                                flush_cue(&mut cur_608_text, &mut cur_608_start, &cur_608_mode, cur_608_row, cur_608_indent, from_sec, to_sec);
+                                cur_608_mode = new_mode;
+                            }
+                        }
+                        Cea608Op::Pac(pac) => {
+                            if cur_608_row != Some(pac.row) && !cur_608_text.is_empty() {
+                                cur_608_text.push_str(" / ");
+                            }
+                            cur_608_row = Some(pac.row);
+                            cur_608_indent = pac.indent;
+                        }
+                        Cea608Op::Text { text } => {
+                            if cur_608_start.is_none() {
+                                cur_608_start = t_opt;
+                            }
+                            cur_608_text.push_str(text);
+                        }
+                        Cea608Op::EndOfCaption | Cea608Op::CarriageReturn => {
+                            flush_cue(&mut cur_608_text, &mut cur_608_start, &cur_608_mode, cur_608_row, cur_608_indent, from_sec, to_sec);
+                        }
+                        Cea608Op::EraseDisplayedMemory if verbose => {
+                            if in_window(t_opt) {
+                                let t = t_opt.unwrap_or(0.0);
+                                println!("{:>8} ({:>6.1}s)  608  [EDM]", fmt_mmss(t), t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            CorpusEvent::Wire(WireEvent::Cea708Packet(pkt)) if verbose => {
+                if in_window(t_opt) {
+                    for svc in &pkt.services {
+                        for cmd in &svc.commands {
+                            if let Cea708Command::DefineWindow(w) = cmd {
+                                let key = (w.window_id, w.anchor_vertical, w.anchor_horizontal);
+                                if last_708_win != Some(key) {
+                                    last_708_win = Some(key);
+                                    let t = t_opt.unwrap_or(0.0);
+                                    println!(
+                                        "{:>8} ({:>6.1}s)  708  DefineWindow win={} v={} h={} anchor={} rows={} cols={} vis={}",
+                                        fmt_mmss(t),
+                                        t,
+                                        w.window_id,
+                                        w.anchor_vertical,
+                                        w.anchor_horizontal,
+                                        w.anchor_id,
+                                        w.row_count,
+                                        w.col_count,
+                                        w.visible
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CorpusEvent::Wire(WireEvent::Discontinuity { kind, detail, .. }) if verbose => {
+                if in_window(t_opt) {
+                    let t = t_opt.unwrap_or(0.0);
+                    println!("{:>8} ({:>6.1}s)  DISC {:?}: {detail}", fmt_mmss(t), t, kind);
+                }
+            }
+            CorpusEvent::XdsSilence {
+                program,
+                silent_seconds,
+            } => {
+                if in_window(t_opt) {
+                    let t = t_opt.unwrap_or(0.0);
+                    println!(
+                        "{:>8} ({:>6.1}s)  XDS_SILENCE prog={program} silent={silent_seconds}s",
+                        fmt_mmss(t),
+                        t
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_cue(&mut cur_608_text, &mut cur_608_start, &cur_608_mode, cur_608_row, cur_608_indent, from_sec, to_sec);
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -969,6 +1217,13 @@ fn main() {
         Commands::Summary { dir } => run_summary(dir),
         Commands::Replay { src, out } => run_replay(src, out),
         Commands::Inspect { dir, kind, limit } => run_inspect(dir, kind, limit),
+        Commands::Timeline {
+            dir,
+            from_sec,
+            to_sec,
+            program,
+            verbose,
+        } => run_timeline(dir, from_sec, to_sec, program, verbose),
     };
     if let Err(err) = res {
         eprintln!("aircheck error: {err}");

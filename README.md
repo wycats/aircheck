@@ -19,7 +19,7 @@ In reality, regulatory mandates (FCC V-Chip) and broadcast syndication mechanics
 - [`crates/aircheck-wire`](crates/aircheck-wire/) — Pure sans-I/O ATSC 1.0 MPEG-TS demuxer, PSI/PSIP (`PAT`, `PMT 0x87`, `STT`, `TVCT`, `MGT`, `EIT`, `ETT`, `SCTE-35`), MPEG-2 Open/Closed GOP reorderer, EIA-608/XDS, CEA-708 `DefineWindow`, `DTG1` AFD, and AC-3 header parser.
 - [`crates/aircheck-corpus`](crates/aircheck-corpus/) — Uniform `CorpusRecord` envelope, session manifests, and the reversible `CorpusSink` storage seam (initially `session.json` + `events.jsonl.zst`).
 - [`crates/aircheck-tuner`](crates/aircheck-tuner/) — SiliconDust HDHomeRun native TCP port `65001` unlocked UDP client with hardware PID filtering and safe preemption cleanup, plus HTTP `:5004` streaming and status discovery.
-- [`crates/aircheck-cli`](crates/aircheck-cli/) — `aircheck` binary (`ingest`, `capture`, `summary`, `inspect`).
+- [`crates/aircheck-cli`](crates/aircheck-cli/) — `aircheck` binary (`ingest`, `capture`, `summary`, `timeline`, `inspect`, `replay`).
 
 ## Quick Start
 
@@ -33,8 +33,9 @@ cargo run --release -p aircheck-cli -- capture --tuner http://tuner.local --rf 2
 # Run continuously with hourly session rotation and polite primary-DVR preemption backoff
 cargo run --release -p aircheck-cli -- capture --tuner http://tuner.local --rf 24 --duration 0 --rotate-secs 3600 --out ./corpus/rf24
 
-# Summarize, inspect, or offline-replay captured wire events through updated parsers
+# Summarize, render a readable timeline, inspect, or offline-replay captured wire events
 cargo run --release -p aircheck-cli -- summary ./corpus/sample
+cargo run --release -p aircheck-cli -- timeline ./corpus/sample --from-sec 280 --to-sec 460
 cargo run --release -p aircheck-cli -- inspect ./corpus/sample --kind xds_packet --limit 20
 cargo run --release -p aircheck-cli -- replay ./corpus/sample --out ./corpus/sample-replayed
 ```
