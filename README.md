@@ -30,10 +30,16 @@ cargo run --release -p aircheck-cli -- ingest ./recording.ts --out ./corpus/samp
 # Passively capture a live raw RF multiplex (unlocked port 65001 UDP or explicit HTTP :5004)
 cargo run --release -p aircheck-cli -- capture --tuner http://tuner.local --rf 24 --duration 60 --out ./corpus/rf24
 
-# Summarize or inspect captured wire events
+# Run continuously with hourly session rotation and polite primary-DVR preemption backoff
+cargo run --release -p aircheck-cli -- capture --tuner http://tuner.local --rf 24 --duration 0 --rotate-secs 3600 --out ./corpus/rf24
+
+# Summarize, inspect, or offline-replay captured wire events through updated parsers
 cargo run --release -p aircheck-cli -- summary ./corpus/sample
 cargo run --release -p aircheck-cli -- inspect ./corpus/sample --kind xds_packet --limit 20
+cargo run --release -p aircheck-cli -- replay ./corpus/sample --out ./corpus/sample-replayed
 ```
+
+A multi-stage [`Containerfile`](Containerfile) is included for running unattended captures under Podman or Docker (use `--network=host` for unlocked port `65001` UDP reception).
 
 ## Project Layout
 

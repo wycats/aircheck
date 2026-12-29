@@ -226,6 +226,16 @@ impl HdHomeRunClient {
         Ok(probe.local_addr()?.ip())
     }
 
+    /// Returns `true` when `tunerN` has neither a `lockkey` nor an active `target`.
+    pub fn tuner_is_free(&self, tuner_index: u8) -> io::Result<bool> {
+        let lock = self.control_get(&format!("/tuner{tuner_index}/lockkey"))?;
+        if lock != "none" {
+            return Ok(false);
+        }
+        let target = self.control_get(&format!("/tuner{tuner_index}/target"))?;
+        Ok(target == "none")
+    }
+
     /// Opens an explicit HTTP `:5004` stream (`/auto/ch<rf>` or `/auto/v<major>.<minor>`).
     pub fn open_http_stream(&self, path: &str) -> io::Result<Box<dyn Read + Send>> {
         let url = format!("http://{}:5004/{}", self.host, path.trim_start_matches('/'));
@@ -262,12 +272,11 @@ impl UnlockedUdpCapture {
         pid_filter: Option<&str>,
         bind_port: u16,
     ) -> io::Result<Self> {
-        // Verify tuner is not currently locked by a primary DVR.
-        let lock = client.control_get(&format!("/tuner{tuner_index}/lockkey"))?;
-        if lock != "none" {
+        // Verify tuner is not currently locked or streaming to another client.
+        if !client.tuner_is_free(tuner_index)? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("tuner{tuner_index} is locked ({lock})"),
+                format!("tuner{tuner_index} is busy"),
             ));
         }
 
@@ -335,6 +344,23 @@ impl Drop for UnlockedUdpCapture {
     }
 }
 
+/// Extracts `(ss, snq, seq)` RF percentages from HDHomeRun `/tunerN/debug` output.
+pub fn parse_debug_telemetry(raw: &str) -> (Option<u8>, Option<u8>, Option<u8>) {
+    let mut ss = None;
+    let mut snq = None;
+    let mut seq = None;
+    for token in raw.split_whitespace() {
+        if let Some(v) = token.strip_prefix("ss=") {
+            ss = v.parse::<u8>().ok();
+        } else if let Some(v) = token.strip_prefix("snq=") {
+            snq = v.parse::<u8>().ok();
+        } else if let Some(v) = token.strip_prefix("seq=") {
+            seq = v.parse::<u8>().ok();
+        }
+    }
+    (ss, snq, seq)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +379,11 @@ mod tests {
     fn normalizes_host_from_url_or_bare_ip() {
         assert_eq!(HdHomeRunClient::new("http://tuner.local:5004/auto/ch24").host, "tuner.local");
         assert_eq!(HdHomeRunClient::new("tuner.local").host, "tuner.local");
+    }
+
+    #[test]
+    fn parses_debug_rf_telemetry_tokens() {
+        let sample = "tun: ch=8vsb:533000000 lock=8vsb:533000000 ss=74 snq=69 seq=100 bps=19392658\ndev: bps=5850000";
+        assert_eq!(parse_debug_telemetry(sample), (Some(74), Some(69), Some(100)));
     }
 }

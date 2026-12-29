@@ -88,6 +88,7 @@ struct VideoPidState {
     cea708: Cea708Decoder,
     last_afd: Option<AfdPayload>,
     last_xds_raw: HashMap<(u8, u8), Vec<u8>>,
+    xds_valid_seen: u64,
 }
 
 #[derive(Debug, Default)]
@@ -189,6 +190,17 @@ impl WireDemuxer {
 
     pub fn program_count(&self) -> usize {
         self.pmt_pids.len()
+    }
+
+    /// Returns `(program_number, valid_xds_packet_count)` across all observed video PIDs,
+    /// counting every valid XDS packet seen on the wire (before state-change deduplication)
+    /// so callers can detect genuine XDS stream silence vs. unchanged ratings.
+    pub fn xds_valid_counts(&self) -> Vec<(u16, u64)> {
+        self.video_pids
+            .values()
+            .filter(|v| v.xds_valid_seen > 0)
+            .map(|v| (v.program, v.xds_valid_seen))
+            .collect()
     }
 
     /// Feeds an arbitrary chunk of MPEG-TS bytes and appends resulting events to `out`.
@@ -622,6 +634,9 @@ impl WireDemuxer {
                     0 => f1_pairs.push((t.data1, t.data2)),
                     1 => {
                         if let Some(pkt) = vs.xds.push_pair(t.data1, t.data2) {
+                            if pkt.checksum_valid {
+                                vs.xds_valid_seen += 1;
+                            }
                             let key = (pkt.class, pkt.packet_type);
                             let changed = !pkt.checksum_valid
                                 || vs.last_xds_raw.get(&key).map(|v| v.as_slice()) != Some(pkt.raw.as_slice());

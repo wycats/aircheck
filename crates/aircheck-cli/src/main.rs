@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aircheck_corpus::{
     CaptureScope, CorpusEvent, CorpusRecord, CorpusSink, JsonlZstdSink, SCHEMA_VERSION,
-    SessionEndReason, SessionManifest, SourceKind, read_manifest, read_records,
+    SessionEndReason, SessionManifest, SourceKind, read_manifest, read_records, replay_session,
 };
-use aircheck_tuner::{HdHomeRunClient, UnlockedUdpCapture};
+use aircheck_tuner::{HdHomeRunClient, UnlockedUdpCapture, parse_debug_telemetry};
 use aircheck_wire::{
     Cea608Op, Cea708Command, StreamTime, WireDemuxer, WireEvent, XdsDecoded,
 };
@@ -73,10 +75,16 @@ enum Commands {
         /// Local UDP bind port for port 65001 capture (0 = ephemeral).
         #[arg(long, default_value_t = 0)]
         udp_port: u16,
-        /// Stop capture cleanly after this many seconds.
+        /// Stop capture cleanly after this many seconds (0 = continuous until SIGINT/SIGTERM).
         #[arg(long, default_value_t = 60)]
         duration: u64,
-        /// Output corpus session directory.
+        /// When running continuously (--duration 0), rotate into fresh session subdirectories every N seconds.
+        #[arg(long, default_value_t = 3600)]
+        rotate_secs: u64,
+        /// Automatically wait with backoff and resume a new session if preempted by a primary DVR.
+        #[arg(long, default_value_t = false)]
+        auto_resume: bool,
+        /// Output corpus session directory (or parent directory when rotating continuously).
         #[arg(long)]
         out: PathBuf,
     },
@@ -84,6 +92,14 @@ enum Commands {
     Summary {
         /// Corpus session directory containing session.json + events.jsonl.zst.
         dir: PathBuf,
+    },
+    /// Re-decode an archived corpus session from its stored raw wire payloads through current parsers.
+    Replay {
+        /// Existing corpus session directory.
+        src: PathBuf,
+        /// Output directory for the re-decoded corpus session.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Inspect individual decoded events matching an event type filter.
     Inspect {
@@ -269,6 +285,26 @@ fn run_ingest(
     Ok(())
 }
 
+fn install_shutdown_flag() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = Arc::clone(&flag);
+    let _ = ctrlc::set_handler(move || {
+        f.store(true, Ordering::SeqCst);
+    });
+    flag
+}
+
+fn sleep_interruptible(dur: Duration, shutdown: &AtomicBool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < dur {
+        if shutdown.load(Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    shutdown.load(Ordering::SeqCst)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture(
     tuner: String,
@@ -279,8 +315,11 @@ fn run_capture(
     tuner_index: u8,
     udp_port: u16,
     duration_secs: u64,
+    rotate_secs: u64,
+    auto_resume: bool,
     out_dir: PathBuf,
 ) -> io::Result<()> {
+    let shutdown = install_shutdown_flag();
     let client = HdHomeRunClient::new(&tuner);
     let chosen_transport = match (transport, rf, &channel) {
         (Some(t), _, _) => t,
@@ -294,11 +333,141 @@ fn run_capture(
         }
     };
 
-    let (source_kind, capture_scope) = match (chosen_transport, rf, &channel) {
+    let continuous = duration_secs == 0;
+    let resume = auto_resume || continuous;
+    let slice_secs = if continuous {
+        if rotate_secs > 0 { rotate_secs } else { 3600 }
+    } else {
+        duration_secs
+    };
+
+    let source_label = match (rf, &channel) {
+        (Some(r), _) => format!("rf{r}"),
+        (None, Some(c)) => format!("v{c}"),
+        _ => "live".to_string(),
+    };
+
+    let mut backoff_secs = 5u64;
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let session_dir = if continuous || resume {
+            out_dir.join(format!("{source_label}-{}", now_utc_ms()))
+        } else {
+            out_dir.clone()
+        };
+
+        match run_capture_session(
+            &client,
+            rf,
+            channel.as_deref(),
+            chosen_transport,
+            filter.as_deref(),
+            tuner_index,
+            udp_port,
+            slice_secs,
+            &session_dir,
+            &shutdown,
+        ) {
+            Ok(reason) => {
+                backoff_secs = 5;
+                match reason {
+                    SessionEndReason::SignalShutdown => break,
+                    SessionEndReason::DurationReached if !continuous => break,
+                    SessionEndReason::DurationReached => {
+                        // Continuous rotation: open next clean hourly session immediately.
+                        continue;
+                    }
+                    SessionEndReason::TunerPreempted
+                    | SessionEndReason::StreamInterrupted
+                    | SessionEndReason::YieldedToPrimaryDvr
+                    | SessionEndReason::Eof => {
+                        if !resume {
+                            break;
+                        }
+                        eprintln!(
+                            "Session ended ({reason:?}); waiting politely ({backoff_secs}s backoff) before checking tuner{tuner_index}..."
+                        );
+                        if sleep_interruptible(Duration::from_secs(backoff_secs), &shutdown) {
+                            break;
+                        }
+                        backoff_secs = (backoff_secs * 2).min(60);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && resume => {
+                eprintln!(
+                    "tuner{tuner_index} is currently in use ({e}); backing off {backoff_secs}s..."
+                );
+                if sleep_interruptible(Duration::from_secs(backoff_secs), &shutdown) {
+                    break;
+                }
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_capture_session(
+    client: &HdHomeRunClient,
+    rf: Option<u16>,
+    channel: Option<&str>,
+    chosen_transport: LiveTransport,
+    filter: Option<&str>,
+    tuner_index: u8,
+    udp_port: u16,
+    duration_secs: u64,
+    out_dir: &PathBuf,
+    shutdown: &AtomicBool,
+) -> io::Result<SessionEndReason> {
+    let (source_kind, capture_scope) = match (chosen_transport, rf, channel) {
         (LiveTransport::Port65001, Some(_), _) => (SourceKind::LivePort65001Udp, CaptureScope::Multiplex),
         (LiveTransport::Http, Some(_), _) => (SourceKind::LiveHttpMux, CaptureScope::Multiplex),
         (_, None, Some(_)) => (SourceKind::LiveHttpProgram, CaptureScope::SingleProgram),
         _ => (SourceKind::LiveHttpMux, CaptureScope::Unknown),
+    };
+
+    // Start tuner acquisition BEFORE creating the corpus directory so busy-tuner backoff
+    // never leaves empty session directories behind.
+    enum LiveSource {
+        Udp(UnlockedUdpCapture),
+        Http(Box<dyn Read + Send>),
+    }
+
+    let mut source = match chosen_transport {
+        LiveTransport::Port65001 => {
+            let rf_num = rf.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "--rf is required for port 65001 capture")
+            })?;
+            let udp = UnlockedUdpCapture::start(
+                client.clone(),
+                tuner_index,
+                rf_num,
+                filter,
+                udp_port,
+            )?;
+            println!(
+                "Capturing unlocked port 65001 RF {rf_num} on tuner{tuner_index} -> {} for {duration_secs}s...",
+                udp.target_uri()
+            );
+            LiveSource::Udp(udp)
+        }
+        LiveTransport::Http => {
+            let path = match (rf, channel) {
+                (Some(r), _) => format!("auto/ch{r}"),
+                (None, Some(c)) => format!("auto/v{c}"),
+                _ => unreachable!(),
+            };
+            let stream = client.open_http_stream(&path)?;
+            println!("Capturing HTTP :5004/{path} for {duration_secs}s...");
+            LiveSource::Http(stream)
+        }
     };
 
     let session_id = make_session_id("live");
@@ -308,14 +477,14 @@ fn run_capture(
         schema_version: SCHEMA_VERSION,
         parser_version: env!("CARGO_PKG_VERSION").to_string(),
         source_kind,
-        source_label: match (rf, &channel) {
+        source_label: match (rf, channel) {
             (Some(r), _) => format!("rf{r}"),
             (None, Some(c)) => format!("v{c}"),
             _ => "live".to_string(),
         },
         capture_scope,
         rf_channel: rf,
-        virtual_channel: channel.clone(),
+        virtual_channel: channel.map(str::to_string),
         started_at_utc_ms: started_ms,
         ended_at_utc_ms: None,
         end_reason: None,
@@ -324,7 +493,7 @@ fn run_capture(
         events_file: "events.jsonl.zst".to_string(),
     };
 
-    let mut sink: Box<dyn CorpusSink> = Box::new(JsonlZstdSink::create(&out_dir, &manifest)?);
+    let mut sink: Box<dyn CorpusSink> = Box::new(JsonlZstdSink::create(out_dir, &manifest)?);
     let mut seq = 0u64;
     sink.write_record(&CorpusRecord {
         session_id: session_id.clone(),
@@ -339,7 +508,7 @@ fn run_capture(
             source_kind,
             capture_scope,
             rf_channel: rf,
-            virtual_channel: channel.clone(),
+            virtual_channel: channel.map(str::to_string),
             schema_version: SCHEMA_VERSION,
             parser_version: env!("CARGO_PKG_VERSION").to_string(),
         },
@@ -351,119 +520,133 @@ fn run_capture(
     let deadline = Instant::now() + Duration::from_secs(duration_secs);
     let mut end_reason = SessionEndReason::DurationReached;
     let mut total_bytes = 0u64;
+    let mut last_telemetry = Instant::now();
+    let mut xds_prev_counts: HashMap<u16, u64> = HashMap::new();
+    let mut xds_last_alive: HashMap<u16, Instant> = HashMap::new();
+    let mut xds_silence_emitted: HashMap<u16, bool> = HashMap::new();
+    let mut pkt_buf = vec![0u8; 65536];
 
-    match chosen_transport {
-        LiveTransport::Port65001 => {
-            let rf_num = rf.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "--rf is required for port 65001 capture")
-            })?;
-            let mut udp = UnlockedUdpCapture::start(
-                client,
-                tuner_index,
-                rf_num,
-                filter.as_deref(),
-                udp_port,
-            )?;
-            println!(
-                "Capturing unlocked port 65001 RF {rf_num} on tuner{tuner_index} -> {} for {duration_secs}s...",
-                udp.target_uri()
-            );
-            let mut pkt_buf = vec![0u8; 65536];
-            let mut last_telemetry = Instant::now();
-            while Instant::now() < deadline {
-                match udp.recv(&mut pkt_buf) {
-                    Ok(n) if n > 0 => {
-                        total_bytes += n as u64;
-                        let now_ms = now_utc_ms();
-                        demuxer.push_bytes(&pkt_buf[..n], &mut wire_events);
-                        for rec in wire_events.drain(..) {
-                            let cr = CorpusRecord::from_wire(session_id.clone(), seq, Some(now_ms), rec);
-                            sink.write_record(&cr)?;
-                            seq += 1;
-                        }
+    while Instant::now() < deadline {
+        if shutdown.load(Ordering::SeqCst) {
+            end_reason = SessionEndReason::SignalShutdown;
+            break;
+        }
+
+        match &mut source {
+            LiveSource::Udp(udp) => match udp.recv(&mut pkt_buf) {
+                Ok(n) if n > 0 => {
+                    total_bytes += n as u64;
+                    let now_ms = now_utc_ms();
+                    demuxer.push_bytes(&pkt_buf[..n], &mut wire_events);
+                    for rec in wire_events.drain(..) {
+                        let cr = CorpusRecord::from_wire(session_id.clone(), seq, Some(now_ms), rec);
+                        sink.write_record(&cr)?;
+                        seq += 1;
                     }
-                    Ok(_) => {}
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            || e.kind() == io::ErrorKind::TimedOut =>
-                    {
-                        // Check if a primary DVR preempted our unlocked tuner!
-                        if !udp.still_owns_target().unwrap_or(false) {
-                            end_reason = SessionEndReason::TunerPreempted;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        end_reason = SessionEndReason::StreamInterrupted;
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if !udp.still_owns_target().unwrap_or(false) {
+                        end_reason = SessionEndReason::TunerPreempted;
                         break;
                     }
                 }
-                if last_telemetry.elapsed() >= Duration::from_secs(15) {
-                    last_telemetry = Instant::now();
-                    if let Ok(raw_status) = udp.debug_telemetry() {
+                Err(_) => {
+                    end_reason = SessionEndReason::StreamInterrupted;
+                    break;
+                }
+            },
+            LiveSource::Http(stream) => match stream.read(&mut pkt_buf) {
+                Ok(0) => {
+                    end_reason = SessionEndReason::StreamInterrupted;
+                    break;
+                }
+                Ok(n) => {
+                    total_bytes += n as u64;
+                    let now_ms = now_utc_ms();
+                    demuxer.push_bytes(&pkt_buf[..n], &mut wire_events);
+                    for rec in wire_events.drain(..) {
+                        let cr = CorpusRecord::from_wire(session_id.clone(), seq, Some(now_ms), rec);
+                        sink.write_record(&cr)?;
+                        seq += 1;
+                    }
+                }
+                Err(_) => {
+                    end_reason = SessionEndReason::StreamInterrupted;
+                    break;
+                }
+            },
+        }
+
+        if last_telemetry.elapsed() >= Duration::from_secs(15) {
+            let now = Instant::now();
+            last_telemetry = now;
+            let now_ms = now_utc_ms();
+
+            // Check per-program XDS liveness (>30s silence marker for active XDS streams).
+            for (prog, cnt) in demuxer.xds_valid_counts() {
+                let prev = xds_prev_counts.insert(prog, cnt).unwrap_or(0);
+                if cnt > prev {
+                    xds_last_alive.insert(prog, now);
+                    xds_silence_emitted.insert(prog, false);
+                } else if let Some(&alive_at) = xds_last_alive.get(&prog) {
+                    let silent_secs = now.duration_since(alive_at).as_secs();
+                    if silent_secs >= 30 && !xds_silence_emitted.get(&prog).copied().unwrap_or(false) {
+                        xds_silence_emitted.insert(prog, true);
                         sink.write_record(&CorpusRecord {
                             session_id: session_id.clone(),
                             seq,
-                            observed_at_utc_ms: Some(now_utc_ms()),
+                            observed_at_utc_ms: Some(now_ms),
                             byte_offset: demuxer.byte_offset(),
                             stream_time: StreamTime::default(),
                             stt_utc_ms: None,
-                            program: None,
+                            program: Some(prog),
                             pid: None,
-                            event: CorpusEvent::TunerTelemetry {
-                                signal_strength: None,
-                                signal_quality: None,
-                                symbol_quality: None,
-                                raw_status,
+                            event: CorpusEvent::XdsSilence {
+                                program: prog,
+                                silent_seconds: silent_secs,
                             },
                         })?;
                         seq += 1;
                     }
                 }
             }
-            udp.release();
-        }
-        LiveTransport::Http => {
-            let path = match (rf, &channel) {
-                (Some(r), _) => format!("auto/ch{r}"),
-                (None, Some(c)) => format!("auto/v{c}"),
-                _ => unreachable!(),
-            };
-            let mut stream = client.open_http_stream(&path)?;
-            println!("Capturing HTTP :5004/{path} for {duration_secs}s...");
-            let mut buf = vec![0u8; 65536];
-            while Instant::now() < deadline {
-                match stream.read(&mut buf) {
-                    Ok(0) => {
-                        end_reason = SessionEndReason::StreamInterrupted;
-                        break;
-                    }
-                    Ok(n) => {
-                        total_bytes += n as u64;
-                        let now_ms = now_utc_ms();
-                        demuxer.push_bytes(&buf[..n], &mut wire_events);
-                        for rec in wire_events.drain(..) {
-                            let cr = CorpusRecord::from_wire(session_id.clone(), seq, Some(now_ms), rec);
-                            sink.write_record(&cr)?;
-                            seq += 1;
-                        }
-                    }
-                    Err(_) => {
-                        end_reason = SessionEndReason::StreamInterrupted;
-                        break;
-                    }
+
+            if let LiveSource::Udp(ref udp) = source {
+                if let Ok(raw_status) = udp.debug_telemetry() {
+                    let (ss, snq, seq_q) = parse_debug_telemetry(&raw_status);
+                    sink.write_record(&CorpusRecord {
+                        session_id: session_id.clone(),
+                        seq,
+                        observed_at_utc_ms: Some(now_ms),
+                        byte_offset: demuxer.byte_offset(),
+                        stream_time: StreamTime::default(),
+                        stt_utc_ms: None,
+                        program: None,
+                        pid: None,
+                        event: CorpusEvent::TunerTelemetry {
+                            signal_strength: ss,
+                            signal_quality: snq,
+                            symbol_quality: seq_q,
+                            raw_status,
+                        },
+                    })?;
+                    seq += 1;
                 }
             }
         }
     }
 
-    demuxer.finish(&mut wire_events);
-    let end_ms = now_utc_ms();
-    for rec in wire_events.drain(..) {
-        let cr = CorpusRecord::from_wire(session_id.clone(), seq, Some(end_ms), rec);
-        sink.write_record(&cr)?;
-        seq += 1;
+    if let LiveSource::Udp(ref mut udp) = source {
+        udp.release();
     }
+
+    // Note: intentionally do NOT flush an incomplete mid-GOP fragment on timed/rotated live cutoff,
+    // avoiding spurious truncated-GOP XDS checksum warnings on the final partial frame.
+    let end_ms = now_utc_ms();
 
     sink.write_record(&CorpusRecord {
         session_id: session_id.clone(),
@@ -500,7 +683,7 @@ fn run_capture(
         out_size as f64 / 1024.0,
         out_dir.display()
     );
-    Ok(())
+    Ok(end_reason)
 }
 
 fn run_summary(dir: PathBuf) -> io::Result<()> {
@@ -737,6 +920,18 @@ fn run_inspect(dir: PathBuf, kind: Option<String>, limit: usize) -> io::Result<(
     Ok(())
 }
 
+fn run_replay(src: PathBuf, out: PathBuf) -> io::Result<()> {
+    let stats = replay_session(&src, &out, env!("CARGO_PKG_VERSION"))?;
+    println!(
+        "Replayed {} records ({} wire events re-decoded, {} changed) -> {}",
+        stats.total_records,
+        stats.redecoded_wire_events,
+        stats.changed_events,
+        out.display()
+    );
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -755,9 +950,24 @@ fn main() {
             tuner_index,
             udp_port,
             duration,
+            rotate_secs,
+            auto_resume,
             out,
-        } => run_capture(tuner, rf, channel, transport, filter, tuner_index, udp_port, duration, out),
+        } => run_capture(
+            tuner,
+            rf,
+            channel,
+            transport,
+            filter,
+            tuner_index,
+            udp_port,
+            duration,
+            rotate_secs,
+            auto_resume,
+            out,
+        ),
         Commands::Summary { dir } => run_summary(dir),
+        Commands::Replay { src, out } => run_replay(src, out),
         Commands::Inspect { dir, kind, limit } => run_inspect(dir, kind, limit),
     };
     if let Err(err) = res {

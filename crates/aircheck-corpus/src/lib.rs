@@ -8,7 +8,13 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use aircheck_wire::{StreamTime, WireEvent, WireRecord};
+use aircheck_wire::{
+    Cea608Decoder, Cea708Packet, StreamTime, WireEvent, WireRecord, XdsPacket,
+    ac3::parse_ac3_syncframe_header,
+    captions::{decode_xds_payload, parse_dtvcc_service_blocks},
+    psi::{parse_pat, parse_pmt, parse_scte35},
+    psip::{parse_eit, parse_ett, parse_mgt, parse_stt, parse_tvct},
+};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -236,20 +242,152 @@ pub fn read_records(dir: impl AsRef<Path>) -> io::Result<Vec<CorpusRecord>> {
     Ok(out)
 }
 
+/// Summary returned by `replay_session`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayStats {
+    pub total_records: u64,
+    pub redecoded_wire_events: u64,
+    pub changed_events: u64,
+}
+
+/// Re-decodes an archived corpus session's compact raw wire payloads through the current
+/// `aircheck-wire` decoders and writes the re-projected session to `dst_dir`.
+pub fn replay_session(
+    src_dir: impl AsRef<Path>,
+    dst_dir: impl AsRef<Path>,
+    parser_version: &str,
+) -> io::Result<ReplayStats> {
+    let mut manifest = read_manifest(&src_dir)?;
+    let records = read_records(&src_dir)?;
+    manifest.parser_version = parser_version.to_string();
+
+    let mut sink: Box<dyn CorpusSink> = Box::new(JsonlZstdSink::create(&dst_dir, &manifest)?);
+    let mut stats = ReplayStats {
+        total_records: 0,
+        redecoded_wire_events: 0,
+        changed_events: 0,
+    };
+
+    for mut rec in records {
+        stats.total_records += 1;
+        if let CorpusEvent::Wire(ref orig) = rec.event {
+            if let Some(redecoded) = redecode_wire_event(orig) {
+                stats.redecoded_wire_events += 1;
+                if &redecoded != orig {
+                    stats.changed_events += 1;
+                }
+                rec.event = CorpusEvent::Wire(redecoded);
+            }
+        }
+        sink.write_record(&rec)?;
+    }
+
+    manifest.events_written = stats.total_records;
+    sink.finish(&manifest)?;
+    Ok(stats)
+}
+
+fn redecode_wire_event(event: &WireEvent) -> Option<WireEvent> {
+    match event {
+        WireEvent::PatChanged { raw, .. } => parse_pat(&raw.0).map(|table| WireEvent::PatChanged {
+            table,
+            raw: raw.clone(),
+        }),
+        WireEvent::PmtChanged { raw, .. } => parse_pmt(&raw.0).map(|table| WireEvent::PmtChanged {
+            table,
+            raw: raw.clone(),
+        }),
+        WireEvent::PsipStt { raw, .. } => parse_stt(&raw.0).map(|table| WireEvent::PsipStt {
+            table,
+            raw: raw.clone(),
+        }),
+        WireEvent::PsipTvctChanged { raw, .. } => {
+            parse_tvct(&raw.0).map(|table| WireEvent::PsipTvctChanged {
+                table,
+                raw: raw.clone(),
+            })
+        }
+        WireEvent::PsipMgtChanged { raw, .. } => {
+            parse_mgt(&raw.0).map(|table| WireEvent::PsipMgtChanged {
+                table,
+                raw: raw.clone(),
+            })
+        }
+        WireEvent::PsipEitChanged { raw, .. } => {
+            parse_eit(&raw.0).map(|table| WireEvent::PsipEitChanged {
+                table,
+                raw: raw.clone(),
+            })
+        }
+        WireEvent::PsipEttChanged { raw, .. } => {
+            parse_ett(&raw.0).map(|table| WireEvent::PsipEttChanged {
+                table,
+                raw: raw.clone(),
+            })
+        }
+        WireEvent::Scte35Section { raw, .. } => {
+            parse_scte35(&raw.0).map(|info| WireEvent::Scte35Section {
+                info,
+                raw: raw.clone(),
+            })
+        }
+        WireEvent::XdsPacket(pkt) => Some(WireEvent::XdsPacket(XdsPacket {
+            class: pkt.class,
+            packet_type: pkt.packet_type,
+            checksum_valid: pkt.checksum_valid,
+            decoded: decode_xds_payload(pkt.class, pkt.packet_type, &pkt.raw),
+            raw: pkt.raw.clone(),
+        })),
+        WireEvent::Cea608Frame(frame) => {
+            let mut dec = Cea608Decoder::default();
+            let pairs: Vec<(u8, u8)> = frame.raw_pairs.iter().map(|p| (p[0], p[1])).collect();
+            dec.decode_picture(&pairs).map(WireEvent::Cea608Frame)
+        }
+        WireEvent::Cea708Packet(pkt) => Some(WireEvent::Cea708Packet(Cea708Packet {
+            sequence_number: pkt.sequence_number,
+            services: parse_dtvcc_service_blocks(&pkt.raw),
+            raw: pkt.raw.clone(),
+        })),
+        WireEvent::AfdChanged { raw, .. } if raw.0.len() >= 5 => {
+            let active_format_flag = (raw.0[4] & 0x40) != 0;
+            let active_format = if active_format_flag && raw.0.len() >= 6 {
+                Some(raw.0[5] & 0x0F)
+            } else {
+                None
+            };
+            Some(WireEvent::AfdChanged {
+                active_format_flag,
+                active_format,
+                raw: raw.clone(),
+            })
+        }
+        WireEvent::Ac3HeaderChanged { raw, .. } => {
+            parse_ac3_syncframe_header(&raw.0).map(|(header, _)| WireEvent::Ac3HeaderChanged {
+                header,
+                raw: raw.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aircheck_wire::DiscontinuityKind;
+    use aircheck_wire::{DiscontinuityKind, XdsDecoded};
 
     #[test]
     fn roundtrips_manifest_and_zstd_jsonl_records() {
         let dir = std::env::temp_dir().join(format!("aircheck_corpus_test_{}", std::process::id()));
+        let replay_dir =
+            std::env::temp_dir().join(format!("aircheck_corpus_replay_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&replay_dir);
 
         let mut manifest = SessionManifest {
             session_id: "test-session".to_string(),
             schema_version: SCHEMA_VERSION,
-            parser_version: "0.1.0".to_string(),
+            parser_version: "0.0.1".to_string(),
             source_kind: SourceKind::OfflineFile,
             source_label: "fixture.ts".to_string(),
             capture_scope: CaptureScope::SingleProgram,
@@ -264,7 +402,7 @@ mod tests {
         };
 
         let mut sink: Box<dyn CorpusSink> = Box::new(JsonlZstdSink::create(&dir, &manifest).unwrap());
-        let rec = CorpusRecord {
+        let rec1 = CorpusRecord {
             session_id: "test-session".to_string(),
             seq: 1,
             observed_at_utc_ms: None,
@@ -283,17 +421,50 @@ mod tests {
                 detail: "test gap".to_string(),
             }),
         };
-        sink.write_record(&rec).unwrap();
+        // Simulate an older parser that stored XdsDecoded::Raw for bytes that now decode as TV-G
+        let rec2 = CorpusRecord {
+            session_id: "test-session".to_string(),
+            seq: 2,
+            observed_at_utc_ms: None,
+            byte_offset: 376,
+            stream_time: StreamTime::default(),
+            stt_utc_ms: None,
+            program: Some(3),
+            pid: Some(0x31),
+            event: CorpusEvent::Wire(WireEvent::XdsPacket(XdsPacket {
+                class: 0x01,
+                packet_type: 0x05,
+                checksum_valid: true,
+                decoded: XdsDecoded::Raw,
+                raw: vec![0x48, 0x43],
+            })),
+        };
+        sink.write_record(&rec1).unwrap();
+        sink.write_record(&rec2).unwrap();
         manifest.packets_seen = 10;
-        manifest.events_written = 1;
+        manifest.events_written = 2;
         manifest.end_reason = Some(SessionEndReason::Eof);
         sink.finish(&manifest).unwrap();
 
         let loaded_manifest = read_manifest(&dir).unwrap();
         assert_eq!(loaded_manifest.packets_seen, 10);
         let records = read_records(&dir).unwrap();
-        assert_eq!(records, vec![rec]);
+        assert_eq!(records, vec![rec1, rec2]);
+
+        let stats = replay_session(&dir, &replay_dir, "0.2.0").unwrap();
+        assert_eq!(stats.total_records, 2);
+        assert_eq!(stats.redecoded_wire_events, 1);
+        assert_eq!(stats.changed_events, 1);
+        let replayed = read_records(&replay_dir).unwrap();
+        match &replayed[1].event {
+            CorpusEvent::Wire(WireEvent::XdsPacket(pkt)) => match &pkt.decoded {
+                XdsDecoded::UsTvRating { rating, .. } => assert_eq!(rating, "TV-G"),
+                other => panic!("expected UsTvRating after replay, got {other:?}"),
+            },
+            other => panic!("unexpected event {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&replay_dir);
     }
 }

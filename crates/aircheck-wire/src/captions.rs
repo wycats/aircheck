@@ -353,7 +353,7 @@ impl XdsDecoder {
     }
 }
 
-fn decode_xds_payload(class: u8, packet_type: u8, payload: &[u8]) -> XdsDecoded {
+pub fn decode_xds_payload(class: u8, packet_type: u8, payload: &[u8]) -> XdsDecoded {
     match (class, packet_type) {
         (0x01, 0x05) if payload.len() >= 2 => {
             let b1 = payload[0];
@@ -468,7 +468,7 @@ impl Cea708Decoder {
     }
 }
 
-fn parse_dtvcc_service_blocks(data: &[u8]) -> Vec<Cea708ServiceBlock> {
+pub fn parse_dtvcc_service_blocks(data: &[u8]) -> Vec<Cea708ServiceBlock> {
     let mut off = 0;
     let mut out = Vec::new();
     while off < data.len() {
