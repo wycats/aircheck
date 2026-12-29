@@ -1,0 +1,16 @@
+/target
+Cargo.lock
+.env
+.env.*
+!.env.example
+captures/
+corpus/
+*.mpg
+*.ts
+*.jsonl
+*.sqlite
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+Thumbs.db
