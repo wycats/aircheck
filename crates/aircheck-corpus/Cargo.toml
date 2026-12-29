@@ -1,0 +1,13 @@
+[package]
+name = "aircheck-corpus"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Corpus manifest, event envelope, and reversible CorpusSink storage seam for aircheck"
+
+[dependencies]
+aircheck-wire = { path = "../aircheck-wire" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zstd = "0.13"

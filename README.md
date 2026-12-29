@@ -14,12 +14,33 @@ In reality, regulatory mandates (FCC V-Chip) and broadcast syndication mechanics
 
 `aircheck` starts small: capturing real, pixel-free metadata corpora from live RF multiplexes and recorded MPEG-TS streams so every downstream protocol model, verification rule, and DVR integration is grounded in observed broadcast data rather than guesswork.
 
+## Workspace Crates
+
+- [`crates/aircheck-wire`](crates/aircheck-wire/) — Pure sans-I/O ATSC 1.0 MPEG-TS demuxer, PSI/PSIP (`PAT`, `PMT 0x87`, `STT`, `TVCT`, `MGT`, `EIT`, `ETT`, `SCTE-35`), MPEG-2 Open/Closed GOP reorderer, EIA-608/XDS, CEA-708 `DefineWindow`, `DTG1` AFD, and AC-3 header parser.
+- [`crates/aircheck-corpus`](crates/aircheck-corpus/) — Uniform `CorpusRecord` envelope, session manifests, and the reversible `CorpusSink` storage seam (initially `session.json` + `events.jsonl.zst`).
+- [`crates/aircheck-tuner`](crates/aircheck-tuner/) — SiliconDust HDHomeRun native TCP port `65001` unlocked UDP client with hardware PID filtering and safe preemption cleanup, plus HTTP `:5004` streaming and status discovery.
+- [`crates/aircheck-cli`](crates/aircheck-cli/) — `aircheck` binary (`ingest`, `capture`, `summary`, `inspect`).
+
+## Quick Start
+
+```sh
+# Ingest a recorded MPEG-TS file or HTTP recording stream into a compact corpus
+cargo run --release -p aircheck-cli -- ingest ./recording.ts --out ./corpus/sample
+
+# Passively capture a live raw RF multiplex (unlocked port 65001 UDP or explicit HTTP :5004)
+cargo run --release -p aircheck-cli -- capture --tuner http://tuner.local --rf 24 --duration 60 --out ./corpus/rf24
+
+# Summarize or inspect captured wire events
+cargo run --release -p aircheck-cli -- summary ./corpus/sample
+cargo run --release -p aircheck-cli -- inspect ./corpus/sample --kind xds_packet --limit 20
+```
+
 ## Project Layout
 
 - `docs/canon/` — Present-tense reference and observed ATSC 1.0 wire baseline.
 - `docs/rfcs/` — Staged RFC corpus ([`README.md`](docs/rfcs/README.md), [`INDEX.md`](docs/rfcs/INDEX.md), [`ideas/`](docs/rfcs/ideas/)).
 - `docs/per/` — Tactical investigation notes, spikes, and PER cycle records.
-- `crates/` — Rust workspace crates (added as accepted RFCs enter Stage 2).
+- `crates/` — Rust 2024 workspace crates implementing accepted RFCs.
 
 ## Privacy & Separation
 

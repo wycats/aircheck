@@ -47,11 +47,12 @@ Each `cc_data` triplet carries `(marker, b1, b2)` where `valid = (marker & 0x04)
 
 ### Other Non-Visual Headers
 
-- **`DTG1` (`00 00 01 B2 44 54 47 31`):** Active Format Description (AFD) emitted per GOP.
-- **AC-3 Audio (`stream_type 0x81`):** Dual elementary streams (`eng` and `spa` SAP) carrying per-frame `acmod` channel layouts (`2.0` vs. `5.1`) and `dialnorm` metadata.
+- **`DTG1` (`00 00 01 B2 44 54 47 31`):** Active Format Description (AFD) emitted per picture/GOP (5–6 canonical bytes, often followed by variable MPEG-2 start-code zero-byte stuffing that parsers must ignore when detecting changes).
+- **AC-3 Audio (`stream_type 0x81`):** Dual elementary streams (`eng` and `spa` SAP) carrying per-frame `acmod` channel layouts (`2.0` vs. `5.1`) and `dialnorm` metadata. Note: tested affiliates can hold AC-3 output constant (e.g., `5.1` 384 kbps `dialnorm=-24` across live sports, syndicated shows, and local commercials), so AC-3 transitions cannot be assumed universal across stations without multi-tower observation.
 
 ## 4. Wire-Parsing Invariants
 
-1. **Display-order caption reassembly:** `GA94` packets in MPEG-2 arrive in decode order (I/P/B frames). Parsers must group pictures by GOP (`00 00 01 B8`) and sort by the 10-bit `temporal_reference` in Picture Start (`00 00 01 00`) before decoding EIA-608/708 streams.
+1. **Display-order caption reassembly (including Open GOPs):** `GA94` packets in MPEG-2 arrive in decode order (I/P/B frames), and North American ATSC 1.0 broadcasts routinely use **Open GOPs** where `I(temporal_reference=2)` arrives immediately before `B(temporal_reference=0)` and `B(temporal_reference=1)` inside the same GOP. Parsers must flush on GOP/Sequence headers (`0xB8`/`0xB3`) or a new I-frame—never prematurely on a B-frame with `temporal_reference == 0`—and sort each GOP by the 10-bit `temporal_reference` before decoding EIA-608/XDS/708 streams.
 2. **CEA-608 2-byte control pairs:** When `(b1 & 0x7F) < 0x20`, `(b1, b2)` is a control code pair and `b2` must never be emitted as printable text. Consecutive identical control pairs are error-resilience duplicates and must be deduplicated.
-3. **Byte-offset vs. timeline coverage:** Padded DVR recordings may contain the target program at the start (normal runtime + long trailing pad) or shifted deep into the file (long sports overrun). Analysis cannot assume the program resides at a fixed tail offset.
+3. **Per-PID PSIP `EIT` deduplication & clock skew:** `EIT-0`, `EIT-1`, `EIT-2`, ... reuse `table_id 0xCB`, `source_id`, and `section_number` across distinct MGT-assigned PIDs (`0x1D00+`), so carousel deduplication must include `pid` in its key. Broadcast `PSIP STT` can also lag host NTP wall clock by tens of seconds, so observation clocks and broadcast clocks must stay distinct.
+4. **Byte-offset vs. timeline coverage:** Padded DVR recordings may contain the target program at the start (normal runtime + long trailing pad) or shifted deep into the file (long sports overrun). Analysis cannot assume the program resides at a fixed tail offset.

@@ -1,0 +1,19 @@
+[package]
+name = "aircheck-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI for aircheck ATSC 1.0 metadata corpus ingestion, live capture, and inspection"
+
+[[bin]]
+name = "aircheck"
+path = "src/main.rs"
+
+[dependencies]
+aircheck-corpus = { path = "../aircheck-corpus" }
+aircheck-tuner = { path = "../aircheck-tuner" }
+aircheck-wire = { path = "../aircheck-wire" }
+clap = { version = "4", features = ["derive"] }
+serde_json = { workspace = true }
+ureq = { version = "2", default-features = false }

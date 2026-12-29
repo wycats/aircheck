@@ -8,6 +8,8 @@ corpus/
 *.mpg
 *.ts
 *.jsonl
+*.jsonl.zst
+*.zst
 *.sqlite
 *.db
 *.db-wal
