@@ -467,4 +467,37 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&replay_dir);
     }
+
+    #[test]
+    fn deserializes_legacy_cea608_ops_without_channel_field() {
+        use aircheck_wire::{Cea608Channel, Cea608Mode, Cea608Op, Cea608Pac};
+
+        let edm: Cea608Op = serde_json::from_str(r#"{"op":"erase_displayed_memory"}"#).unwrap();
+        assert_eq!(
+            edm,
+            Cea608Op::EraseDisplayedMemory {
+                channel: Cea608Channel::Cc1
+            }
+        );
+        let mode: Cea608Op =
+            serde_json::from_str(r#"{"op":"mode","mode":"paint_on"}"#).unwrap();
+        assert_eq!(
+            mode,
+            Cea608Op::Mode {
+                channel: Cea608Channel::Cc1,
+                mode: Cea608Mode::PaintOn
+            }
+        );
+        let pac: Cea608Op =
+            serde_json::from_str(r#"{"op":"pac","row":14,"indent":4,"underline":false}"#).unwrap();
+        assert_eq!(
+            pac,
+            Cea608Op::Pac(Cea608Pac {
+                channel: Cea608Channel::Cc1,
+                row: 14,
+                indent: Some(4),
+                underline: false
+            })
+        );
+    }
 }

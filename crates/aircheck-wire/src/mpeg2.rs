@@ -3,13 +3,15 @@
 //! Scans only start codes (`00 00 01 xx`) in MPEG-2 video PES payloads (`stream_type 0x02`),
 //! immediately discarding video slice pixels (`0x01..0xAF`). Buffers ATSC A/53 `GA94`
 //! caption triplets and `DTG1` Active Format Description payloads per picture and flushes
-//! them in ascending 10-bit `temporal_reference` display order at every GOP/Sequence
-//! boundary, wrap, discontinuity, or 64-picture safety cap.
+//! them in ascending 10-bit `temporal_reference` display order (including 1023→0 wraparound)
+//! at every GOP/Sequence boundary, new I-frame, discontinuity, or 256-picture safety cap.
 
 use serde::{Deserialize, Serialize};
 
 /// Maximum buffered pictures before forcing a safety flush + `GopBufferOverflow`.
-pub const MAX_GOP_PICTURES: usize = 64;
+/// Sized well above 1.5s–2.0s 59.94p/1080i broadcast GOPs (~90–120 pictures) while remaining
+/// strictly below half the 10-bit `temporal_reference` ring (512) for unambiguous wrap sorting.
+pub const MAX_GOP_PICTURES: usize = 256;
 
 /// A single validated ATSC A/53 `cc_data` triplet (`GA94\x03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +200,7 @@ impl Mpeg2VideoScanner {
                 // temporal_reference=2, followed immediately by B-frames with temporal_reference=0,1
                 // that belong to the SAME GOP. Therefore do NOT flush merely because a B-frame has
                 // temporal_reference==0! Only flush without a GOP/Sequence header when a second
-                // I-frame (coding_type == 1) starts a new GOP or the 64-picture safety cap is hit.
+                // I-frame (coding_type == 1) starts a new GOP or the MAX_GOP_PICTURES safety cap is hit.
                 let saw_i_frame = self.gop_pics.iter().any(|p| p.picture_coding_type == 1);
                 if picture_coding_type == 1 && saw_i_frame {
                     self.flush_gop(out);
@@ -270,7 +272,19 @@ impl Mpeg2VideoScanner {
         if self.gop_pics.is_empty() {
             return;
         }
-        self.gop_pics.sort_by_key(|p| p.temporal_reference);
+        // Handle 10-bit temporal_reference wraparound (1023 -> 0) for long intra-refresh
+        // streams that omit 0xB8 GOP headers. Since MAX_GOP_PICTURES (256) < 512, seeing
+        // both low (<256) and high (>=768) references in one GOP unambiguously indicates wrap.
+        let has_low = self.gop_pics.iter().any(|p| p.temporal_reference < 256);
+        let has_high = self.gop_pics.iter().any(|p| p.temporal_reference >= 768);
+        let wraps = has_low && has_high;
+        self.gop_pics.sort_by_key(|p| {
+            if wraps && p.temporal_reference < 512 {
+                p.temporal_reference + 1024
+            } else {
+                p.temporal_reference
+            }
+        });
         for p in self.gop_pics.drain(..) {
             if !p.cc_triplets.is_empty() || p.afd.is_some() {
                 out.push(OrderedPicture {
@@ -357,5 +371,59 @@ mod tests {
         assert_eq!(out[0].afd, out[1].afd);
         assert_eq!(out[0].afd.as_ref().unwrap().raw.len(), 6);
         assert_eq!(out[0].afd.as_ref().unwrap().active_format, Some(10));
+    }
+
+    #[test]
+    fn reorders_long_90_picture_gop_without_overflow() {
+        // Real 1.5s 59.94p / field-coded 1080i ATSC 1.0 GOPs routinely hold 90 pictures (> 64).
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0x00, 0x00, 0x01, 0xB8, 0x00, 0x08, 0x00, 0x00]);
+        // Open-GOP I(2), B(0), B(1), then 29 P+2B triplets -> 90 pictures total (refs 0..90)
+        stream.extend_from_slice(&pic_with_cc(2, 1, b'0', b'2'));
+        stream.extend_from_slice(&pic_with_cc(0, 3, b'0', b'0'));
+        stream.extend_from_slice(&pic_with_cc(1, 3, b'0', b'1'));
+        for base in (3u16..90).step_by(3) {
+            let p_ref = base + 2;
+            stream.extend_from_slice(&pic_with_cc(p_ref, 2, b'P', (p_ref % 10) as u8 + b'0'));
+            stream.extend_from_slice(&pic_with_cc(base, 3, b'B', (base % 10) as u8 + b'0'));
+            stream.extend_from_slice(&pic_with_cc(base + 1, 3, b'B', ((base + 1) % 10) as u8 + b'0'));
+        }
+
+        let mut scanner = Mpeg2VideoScanner::new();
+        let mut out = Vec::new();
+        assert!(!scanner.push(&stream, None, 0, &mut out));
+        scanner.flush_eof(&mut out);
+
+        assert_eq!(out.len(), 90);
+        let refs: Vec<u16> = out.iter().map(|p| p.temporal_reference).collect();
+        let expected: Vec<u16> = (0u16..90).collect();
+        assert_eq!(refs, expected);
+    }
+
+    #[test]
+    fn reorders_10bit_temporal_reference_wraparound() {
+        let mut stream = Vec::new();
+        // Intra-refresh / no-0xB8 wrap across 1023 -> 0:
+        // Decode order: I(1023), B(1021), B(1022), P(2), B(0), B(1)
+        stream.extend_from_slice(&pic_with_cc(1023, 1, b'E', b'F'));
+        stream.extend_from_slice(&pic_with_cc(1021, 3, b'A', b'B'));
+        stream.extend_from_slice(&pic_with_cc(1022, 3, b'C', b'D'));
+        stream.extend_from_slice(&pic_with_cc(2, 2, b'K', b'L'));
+        stream.extend_from_slice(&pic_with_cc(0, 3, b'G', b'H'));
+        stream.extend_from_slice(&pic_with_cc(1, 3, b'I', b'J'));
+
+        let mut scanner = Mpeg2VideoScanner::new();
+        let mut out = Vec::new();
+        assert!(!scanner.push(&stream, None, 0, &mut out));
+        scanner.flush_eof(&mut out);
+
+        let refs: Vec<u16> = out.iter().map(|p| p.temporal_reference).collect();
+        assert_eq!(refs, vec![1021, 1022, 1023, 0, 1, 2]);
+        let decoded: String = out
+            .iter()
+            .flat_map(|p| p.cc_triplets.iter())
+            .flat_map(|t| [char::from(t.data1), char::from(t.data2)])
+            .collect();
+        assert_eq!(decoded, "ABCDEFGHIJKL");
     }
 }

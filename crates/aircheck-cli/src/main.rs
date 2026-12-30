@@ -797,10 +797,10 @@ fn run_summary(dir: PathBuf) -> io::Result<()> {
                     *counts.entry("cea608_frame").or_default() += 1;
                     for op in &frame.ops {
                         match op {
-                            Cea608Op::Mode { mode } => {
+                            Cea608Op::Mode { channel, mode } if *channel == aircheck_wire::Cea608Channel::Cc1 => {
                                 *c608_modes.entry(format!("{mode:?}")).or_default() += 1;
                             }
-                            Cea608Op::Pac(pac) => {
+                            Cea608Op::Pac(pac) if pac.channel == aircheck_wire::Cea608Channel::Cc1 => {
                                 *c608_rows.entry(pac.row).or_default() += 1;
                             }
                             _ => {}
@@ -1094,33 +1094,35 @@ fn run_timeline(
             CorpusEvent::Wire(WireEvent::Cea608Frame(frame)) => {
                 for op in &frame.ops {
                     match op {
-                        Cea608Op::Mode { mode } => {
+                        Cea608Op::Mode { channel, mode } if *channel == aircheck_wire::Cea608Channel::Cc1 => {
                             let new_mode = format!("{mode:?}");
                             if new_mode != cur_608_mode {
                                 flush_cue(&mut cur_608_text, &mut cur_608_start, &cur_608_mode, cur_608_row, cur_608_indent, from_sec, to_sec);
                                 cur_608_mode = new_mode;
                             }
                         }
-                        Cea608Op::Pac(pac) => {
+                        Cea608Op::Pac(pac) if pac.channel == aircheck_wire::Cea608Channel::Cc1 => {
                             if cur_608_row != Some(pac.row) && !cur_608_text.is_empty() {
                                 cur_608_text.push_str(" / ");
                             }
                             cur_608_row = Some(pac.row);
                             cur_608_indent = pac.indent;
                         }
-                        Cea608Op::Text { text } => {
+                        Cea608Op::Text { channel, text } if *channel == aircheck_wire::Cea608Channel::Cc1 => {
                             if cur_608_start.is_none() {
                                 cur_608_start = t_opt;
                             }
                             cur_608_text.push_str(text);
                         }
-                        Cea608Op::EndOfCaption | Cea608Op::CarriageReturn => {
+                        Cea608Op::EndOfCaption { channel } | Cea608Op::CarriageReturn { channel }
+                            if *channel == aircheck_wire::Cea608Channel::Cc1 =>
+                        {
                             flush_cue(&mut cur_608_text, &mut cur_608_start, &cur_608_mode, cur_608_row, cur_608_indent, from_sec, to_sec);
                         }
-                        Cea608Op::EraseDisplayedMemory if verbose => {
+                        Cea608Op::EraseDisplayedMemory { channel } if verbose => {
                             if in_window(t_opt) {
                                 let t = t_opt.unwrap_or(0.0);
-                                println!("{:>8} ({:>6.1}s)  608  [EDM]", fmt_mmss(t), t);
+                                println!("{:>8} ({:>6.1}s)  608  [EDM {:?}]", fmt_mmss(t), t, channel);
                             }
                         }
                         _ => {}

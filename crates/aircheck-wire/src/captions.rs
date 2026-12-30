@@ -2,6 +2,24 @@
 
 use serde::{Deserialize, Serialize};
 
+/// EIA-608 Field 1 data channel (`CC1` = `0x10..=0x17`, `CC2` = `0x18..=0x1F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cea608Channel {
+    #[default]
+    Cc1,
+    Cc2,
+}
+
+impl Cea608Channel {
+    fn index(self) -> usize {
+        match self {
+            Self::Cc1 => 0,
+            Self::Cc2 => 1,
+        }
+    }
+}
+
 /// EIA-608 caption presentation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +32,8 @@ pub enum Cea608Mode {
 /// Decoded EIA-608 Preamble Address Code (`row` 1..=15, optional 4-col `indent` 0..=28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cea608Pac {
+    #[serde(default)]
+    pub channel: Cea608Channel,
     pub row: u8,
     pub indent: Option<u8>,
     pub underline: bool,
@@ -23,15 +43,42 @@ pub struct Cea608Pac {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Cea608Op {
-    Mode { mode: Cea608Mode },
+    Mode {
+        #[serde(default)]
+        channel: Cea608Channel,
+        mode: Cea608Mode,
+    },
     Pac(Cea608Pac),
-    TabOffset { cols: u8 },
-    EraseDisplayedMemory,
-    EraseNonDisplayedMemory,
-    EndOfCaption,
-    CarriageReturn,
-    Backspace,
-    Text { text: String },
+    TabOffset {
+        #[serde(default)]
+        channel: Cea608Channel,
+        cols: u8,
+    },
+    EraseDisplayedMemory {
+        #[serde(default)]
+        channel: Cea608Channel,
+    },
+    EraseNonDisplayedMemory {
+        #[serde(default)]
+        channel: Cea608Channel,
+    },
+    EndOfCaption {
+        #[serde(default)]
+        channel: Cea608Channel,
+    },
+    CarriageReturn {
+        #[serde(default)]
+        channel: Cea608Channel,
+    },
+    Backspace {
+        #[serde(default)]
+        channel: Cea608Channel,
+    },
+    Text {
+        #[serde(default)]
+        channel: Cea608Channel,
+        text: String,
+    },
 }
 
 /// Display-ordered EIA-608 Field 1 event for one picture.
@@ -103,6 +150,7 @@ pub enum Cea708Command {
     DisplayWindows { mask: u8 },
     HideWindows { mask: u8 },
     DeleteWindows { mask: u8 },
+    Reset,
     Text { text: String },
 }
 
@@ -122,15 +170,18 @@ pub struct Cea708Packet {
     pub raw: Vec<u8>,
 }
 
-/// Stateful EIA-608 Field 1 decoder (handles consecutive control-pair deduplication).
+/// Stateful EIA-608 Field 1 decoder (separates CC1 vs. CC2, deduplicates per-channel
+/// error-resilience repeats, and resets duplicate tracking on null padding pairs).
 #[derive(Debug, Default)]
 pub struct Cea608Decoder {
-    last_ctrl: Option<(u8, u8)>,
+    active_channel: Cea608Channel,
+    last_ctrl: [Option<(u8, u8)>; 2],
 }
 
 impl Cea608Decoder {
     pub fn reset(&mut self) {
-        self.last_ctrl = None;
+        self.active_channel = Cea608Channel::Cc1;
+        self.last_ctrl = [None, None];
     }
 
     pub fn decode_picture(&mut self, pairs: &[(u8, u8)]) -> Option<Cea608Frame> {
@@ -138,11 +189,18 @@ impl Cea608Decoder {
         let mut raw_pairs = Vec::new();
         let mut text_all = String::new();
         let mut cur_text = String::new();
+        let mut cur_text_channel = self.active_channel;
 
-        let flush_text = |cur: &mut String, ops: &mut Vec<Cea608Op>, all: &mut String| {
+        let flush_text = |cur: &mut String,
+                          ch: Cea608Channel,
+                          ops: &mut Vec<Cea608Op>,
+                          all: &mut String| {
             if !cur.is_empty() {
-                all.push_str(cur);
+                if ch == Cea608Channel::Cc1 {
+                    all.push_str(cur);
+                }
                 ops.push(Cea608Op::Text {
+                    channel: ch,
                     text: std::mem::take(cur),
                 });
             }
@@ -152,22 +210,36 @@ impl Cea608Decoder {
             let b1 = raw1 & 0x7F;
             let b2 = raw2 & 0x7F;
             if b1 == 0 && b2 == 0 {
+                // EIA-608 null padding ends consecutive control-code error-resilience runs.
+                self.last_ctrl = [None, None];
                 continue;
             }
             if b1 < 0x20 {
                 // CEA-608 rule: NEVER emit b2 as printable text when b1 < 0x20.
-                // Deduplicate error-resilience back-to-back repeats.
-                if self.last_ctrl == Some((b1, b2)) {
+                // Determine Field 1 channel (CC1: 0x10..=0x17, CC2: 0x18..=0x1F) and
+                // deduplicate consecutive repeats independently per channel.
+                let channel = if b1 >= 0x18 {
+                    Cea608Channel::Cc2
+                } else {
+                    Cea608Channel::Cc1
+                };
+                self.active_channel = channel;
+
+                let slot = &mut self.last_ctrl[channel.index()];
+                if *slot == Some((b1, b2)) {
                     continue;
                 }
-                self.last_ctrl = Some((b1, b2));
+                *slot = Some((b1, b2));
                 raw_pairs.push([b1, b2]);
 
                 // Preamble Address Codes (Channel 1: 0x10..=0x17, Channel 2: 0x18..=0x1F; b2 >= 0x40)
                 if (0x10..=0x1F).contains(&b1) && b2 >= 0x40 {
                     if let Some(pac) = decode_pac(b1, b2) {
-                        flush_text(&mut cur_text, &mut ops, &mut text_all);
-                        if !text_all.is_empty() && !text_all.ends_with(' ') {
+                        flush_text(&mut cur_text, cur_text_channel, &mut ops, &mut text_all);
+                        if channel == Cea608Channel::Cc1
+                            && !text_all.is_empty()
+                            && !text_all.ends_with(' ')
+                        {
                             text_all.push(' ');
                         }
                         ops.push(Cea608Op::Pac(pac));
@@ -175,45 +247,74 @@ impl Cea608Decoder {
                     continue;
                 }
 
-                // Miscellaneous control codes (0x14 / 0x1C for Ch1/Ch2)
+                // Miscellaneous control codes (0x14 for CC1, 0x1C for CC2)
                 if b1 == 0x14 || b1 == 0x1C {
-                    flush_text(&mut cur_text, &mut ops, &mut text_all);
+                    flush_text(&mut cur_text, cur_text_channel, &mut ops, &mut text_all);
                     match b2 {
-                        0x20 => ops.push(Cea608Op::Mode { mode: Cea608Mode::PopOn }),
-                        0x21 => ops.push(Cea608Op::Backspace),
-                        0x25 => ops.push(Cea608Op::Mode { mode: Cea608Mode::RollUp(2) }),
-                        0x26 => ops.push(Cea608Op::Mode { mode: Cea608Mode::RollUp(3) }),
-                        0x27 => ops.push(Cea608Op::Mode { mode: Cea608Mode::RollUp(4) }),
-                        0x29 => ops.push(Cea608Op::Mode { mode: Cea608Mode::PaintOn }),
-                        0x2C => ops.push(Cea608Op::EraseDisplayedMemory),
+                        0x20 => ops.push(Cea608Op::Mode {
+                            channel,
+                            mode: Cea608Mode::PopOn,
+                        }),
+                        0x21 => ops.push(Cea608Op::Backspace { channel }),
+                        0x25 => ops.push(Cea608Op::Mode {
+                            channel,
+                            mode: Cea608Mode::RollUp(2),
+                        }),
+                        0x26 => ops.push(Cea608Op::Mode {
+                            channel,
+                            mode: Cea608Mode::RollUp(3),
+                        }),
+                        0x27 => ops.push(Cea608Op::Mode {
+                            channel,
+                            mode: Cea608Mode::RollUp(4),
+                        }),
+                        0x29 => ops.push(Cea608Op::Mode {
+                            channel,
+                            mode: Cea608Mode::PaintOn,
+                        }),
+                        0x2C => ops.push(Cea608Op::EraseDisplayedMemory { channel }),
                         0x2D => {
-                            if !text_all.is_empty() && !text_all.ends_with(' ') {
+                            if channel == Cea608Channel::Cc1
+                                && !text_all.is_empty()
+                                && !text_all.ends_with(' ')
+                            {
                                 text_all.push(' ');
                             }
-                            ops.push(Cea608Op::CarriageReturn);
+                            ops.push(Cea608Op::CarriageReturn { channel });
                         }
-                        0x2E => ops.push(Cea608Op::EraseNonDisplayedMemory),
+                        0x2E => ops.push(Cea608Op::EraseNonDisplayedMemory { channel }),
                         0x2F => {
-                            if !text_all.is_empty() && !text_all.ends_with(' ') {
+                            if channel == Cea608Channel::Cc1
+                                && !text_all.is_empty()
+                                && !text_all.ends_with(' ')
+                            {
                                 text_all.push(' ');
                             }
-                            ops.push(Cea608Op::EndOfCaption);
+                            ops.push(Cea608Op::EndOfCaption { channel });
                         }
                         _ => {}
                     }
                     continue;
                 }
 
-                // Tab Offsets (0x17 / 0x1F, b2 in 0x21..=0x23)
+                // Tab Offsets (0x17 for CC1, 0x1F for CC2; b2 in 0x21..=0x23)
                 if (b1 == 0x17 || b1 == 0x1F) && (0x21..=0x23).contains(&b2) {
-                    flush_text(&mut cur_text, &mut ops, &mut text_all);
-                    ops.push(Cea608Op::TabOffset { cols: b2 - 0x20 });
+                    flush_text(&mut cur_text, cur_text_channel, &mut ops, &mut text_all);
+                    ops.push(Cea608Op::TabOffset {
+                        channel,
+                        cols: b2 - 0x20,
+                    });
                 }
                 continue;
             }
 
-            // Printable ASCII pair
-            self.last_ctrl = None;
+            // Printable ASCII pair belongs to active_channel
+            let ch = self.active_channel;
+            if !cur_text.is_empty() && cur_text_channel != ch {
+                flush_text(&mut cur_text, cur_text_channel, &mut ops, &mut text_all);
+            }
+            cur_text_channel = ch;
+            self.last_ctrl[ch.index()] = None;
             raw_pairs.push([b1, b2]);
             if (0x20..=0x7E).contains(&b1) {
                 cur_text.push(char::from(b1));
@@ -223,7 +324,7 @@ impl Cea608Decoder {
             }
         }
 
-        flush_text(&mut cur_text, &mut ops, &mut text_all);
+        flush_text(&mut cur_text, cur_text_channel, &mut ops, &mut text_all);
         if ops.is_empty() && raw_pairs.is_empty() {
             None
         } else {
@@ -237,6 +338,11 @@ impl Cea608Decoder {
 }
 
 fn decode_pac(b1: u8, b2: u8) -> Option<Cea608Pac> {
+    let channel = if b1 >= 0x18 {
+        Cea608Channel::Cc2
+    } else {
+        Cea608Channel::Cc1
+    };
     let base = if b1 >= 0x18 { b1 - 8 } else { b1 };
     let hi = b2 >= 0x60;
     let row = match (base, hi) {
@@ -263,6 +369,7 @@ fn decode_pac(b1: u8, b2: u8) -> Option<Cea608Pac> {
         None
     };
     Some(Cea608Pac {
+        channel,
         row,
         indent,
         underline: (b2 & 0x01) != 0,
@@ -583,9 +690,14 @@ fn parse_cea708_commands(block: &[u8]) -> Vec<Cea708Command> {
                 }));
                 i += 7;
             }
+            0x8F => {
+                flush(&mut text, &mut cmds);
+                cmds.push(Cea708Command::Reset);
+                i += 1;
+            }
             // Other C1 commands with known fixed parameter lengths per CEA-708-E Table 11
             0x8B | 0x8D => i += 2,
-            0x8E | 0x8F => i += 1,
+            0x8E => i += 1,
             0x90 | 0x92 => i += 3,
             0x91 => i += 4,
             0x97 => i += 5,
@@ -614,14 +726,88 @@ mod tests {
         let frame = dec.decode_picture(&pairs).expect("frame");
         assert_eq!(frame.text, "Hi");
         assert_eq!(frame.ops.len(), 3);
-        assert_eq!(frame.ops[0], Cea608Op::Mode { mode: Cea608Mode::PopOn });
+        assert_eq!(
+            frame.ops[0],
+            Cea608Op::Mode {
+                channel: Cea608Channel::Cc1,
+                mode: Cea608Mode::PopOn
+            }
+        );
         assert_eq!(
             frame.ops[1],
             Cea608Op::Pac(Cea608Pac {
+                channel: Cea608Channel::Cc1,
                 row: 14,
                 indent: Some(4),
                 underline: false,
             })
+        );
+    }
+
+    #[test]
+    fn cea608_separates_cc1_cc2_and_resets_on_null() {
+        let mut dec = Cea608Decoder::default();
+        // Interleaved CC1 + CC2 flush with error-resilience repeats, then null frame, then fresh CC1 EDM
+        let f1 = dec
+            .decode_picture(&[(0x14, 0x2C), (0x1C, 0x2C), (0x14, 0x2C), (0x1C, 0x2C)])
+            .expect("frame 1");
+        assert_eq!(
+            f1.ops,
+            vec![
+                Cea608Op::EraseDisplayedMemory {
+                    channel: Cea608Channel::Cc1
+                },
+                Cea608Op::EraseDisplayedMemory {
+                    channel: Cea608Channel::Cc2
+                },
+            ]
+        );
+        // Null frame clears duplicate tracking so a subsequent CC1 EDM is NOT dropped
+        assert!(dec.decode_picture(&[(0x00, 0x00)]).is_none());
+        let f2 = dec.decode_picture(&[(0x14, 0x2C)]).expect("frame 2");
+        assert_eq!(
+            f2.ops,
+            vec![Cea608Op::EraseDisplayedMemory {
+                channel: Cea608Channel::Cc1
+            }]
+        );
+
+        // CC2 text stays tagged Cc2 and does not leak into primary CC1 frame.text
+        let f3 = dec
+            .decode_picture(&[(0x1C, 0x20), (b'E', b'S')])
+            .expect("frame 3");
+        assert_eq!(f3.text, "");
+        assert_eq!(
+            f3.ops,
+            vec![
+                Cea608Op::Mode {
+                    channel: Cea608Channel::Cc2,
+                    mode: Cea608Mode::PopOn
+                },
+                Cea608Op::Text {
+                    channel: Cea608Channel::Cc2,
+                    text: "ES".to_string()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn cea708_decodes_reset_0x8f() {
+        let mut dec = Cea708Decoder::default();
+        // Service 1, len=2: Reset (0x8F) + 'A' (0x41); packet_size = 4 (size_code=2)
+        let payload = [0x22, 0x8F, b'A', 0x00];
+        let _ = dec.push_triplet(3, (1 << 6) | 2, payload[0]);
+        let step = dec.push_triplet(2, payload[1], payload[2]);
+        let pkt = step.packet.expect("packet");
+        assert_eq!(
+            pkt.services[0].commands,
+            vec![
+                Cea708Command::Reset,
+                Cea708Command::Text {
+                    text: "A".to_string()
+                }
+            ]
         );
     }
 

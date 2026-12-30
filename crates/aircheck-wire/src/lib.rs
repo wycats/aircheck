@@ -16,8 +16,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use ac3::{Ac3AudioCodingMode, Ac3Header};
 pub use captions::{
-    Cea608Decoder, Cea608Frame, Cea608Mode, Cea608Op, Cea608Pac, Cea708Command, Cea708Packet,
-    Cea708ServiceBlock, Cea708WindowDef, XdsDecoded, XdsPacket,
+    Cea608Channel, Cea608Decoder, Cea608Frame, Cea608Mode, Cea608Op, Cea608Pac, Cea708Command,
+    Cea708Packet, Cea708ServiceBlock, Cea708WindowDef, XdsDecoded, XdsPacket,
 };
 pub use psi::{ContentAdvisory, PatEntry, PatTable, PmtStream, PmtTable, Scte35Info};
 pub use psip::{EitEvent, MgtEntry, PsipEit, PsipEtt, PsipMgt, PsipStt, PsipTvct, TvctChannel};
