@@ -7,6 +7,8 @@ repository.workspace = true
 description = "HDHomeRun native port 65001 control protocol and HTTP streaming transport for aircheck"
 
 [dependencies]
+aircheck-wire = { path = "../aircheck-wire" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = "0.5"
 ureq = { version = "2", default-features = false, features = ["json"] }
