@@ -15,8 +15,9 @@ use crate::common::parser_version;
 struct ProgramSummary {
     xds_ratings: Vec<(Option<f64>, u64, String)>,
     xds_silences: usize,
+    xds_resumes: usize,
     afd_transitions: Vec<(Option<f64>, bool, Option<u8>)>,
-    ac3_transitions: Vec<(Option<f64>, u16, String, Option<u16>, u8)>,
+    ac3_transitions: Vec<(Option<f64>, u16, String, Option<u16>, u8, &'static str)>,
     c608_modes: BTreeMap<String, usize>,
     c608_rows: BTreeMap<u8, usize>,
     c708_anchors: BTreeMap<(u8, u8, u8), usize>,
@@ -78,6 +79,10 @@ pub fn run_summary(dir: PathBuf) -> io::Result<()> {
             CorpusEvent::XdsSilence { program, .. } => {
                 *counts.entry("xds_silence").or_default() += 1;
                 programs.entry(*program).or_default().xds_silences += 1;
+            }
+            CorpusEvent::XdsResumed { program, .. } => {
+                *counts.entry("xds_resumed").or_default() += 1;
+                programs.entry(*program).or_default().xds_resumes += 1;
             }
             CorpusEvent::Wire(we) => match we {
                 WireEvent::Discontinuity { .. } => {
@@ -201,6 +206,7 @@ pub fn run_summary(dir: PathBuf) -> io::Result<()> {
                         header.layout.clone(),
                         header.bitrate_kbps,
                         header.dialnorm,
+                        header.bsmod_label(),
                     ));
                 }
             },
@@ -267,11 +273,12 @@ pub fn run_summary(dir: PathBuf) -> io::Result<()> {
         };
         println!("\n--- {heading} ---");
 
-        if !ps.xds_ratings.is_empty() || ps.xds_silences > 0 {
+        if !ps.xds_ratings.is_empty() || ps.xds_silences > 0 || ps.xds_resumes > 0 {
             println!(
-                "  XDS 0x01:0x05 US TV rating transitions ({}, silence events={}):",
+                "  XDS 0x01:0x05 US TV rating transitions ({}, silence={}, resumed={}):",
                 ps.xds_ratings.len(),
-                ps.xds_silences
+                ps.xds_silences,
+                ps.xds_resumes
             );
             for (pts, off, r) in ps.xds_ratings.iter().take(20) {
                 println!(
@@ -292,9 +299,9 @@ pub fn run_summary(dir: PathBuf) -> io::Result<()> {
         }
         if !ps.ac3_transitions.is_empty() {
             println!("  AC-3 transitions ({}):", ps.ac3_transitions.len());
-            for (pts, pid, layout, br, dn) in ps.ac3_transitions.iter().take(10) {
+            for (pts, pid, layout, br, dn, bsmod) in ps.ac3_transitions.iter().take(10) {
                 println!(
-                    "    t={:<8} pid={pid:#06x} layout={layout} bitrate={br:?}kbps dialnorm=-{dn}",
+                    "    t={:<8} pid={pid:#06x} layout={layout} bitrate={br:?}kbps dialnorm=-{dn} mode={bsmod}",
                     pts.map(|x| format!("{x:.1}s")).unwrap_or_else(|| "-".into())
                 );
             }
@@ -327,6 +334,7 @@ fn event_kind_name(ev: &CorpusEvent) -> &'static str {
         CorpusEvent::SessionEnded { .. } => "session_ended",
         CorpusEvent::TunerTelemetry { .. } => "tuner_telemetry",
         CorpusEvent::XdsSilence { .. } => "xds_silence",
+        CorpusEvent::XdsResumed { .. } => "xds_resumed",
         CorpusEvent::Wire(we) => match we {
             WireEvent::Discontinuity { .. } => "discontinuity",
             WireEvent::PatChanged { .. } => "pat_changed",
@@ -547,13 +555,14 @@ pub fn run_timeline(
                 if in_window(t_opt) {
                     let t = t_opt.unwrap_or(0.0);
                     println!(
-                        "{:>9} ({:>6.1}s)  {ptag}AC3  pid={:#06x} {} {:?}kbps dialnorm=-{}",
+                        "{:>9} ({:>6.1}s)  {ptag}AC3  pid={:#06x} {} {:?}kbps dialnorm=-{} mode={}",
                         fmt_mmss(t),
                         t,
                         rec.pid.unwrap_or(0),
                         header.layout,
                         header.bitrate_kbps,
-                        header.dialnorm
+                        header.dialnorm,
+                        header.bsmod_label()
                     );
                 }
             }
@@ -690,11 +699,38 @@ pub fn run_timeline(
             CorpusEvent::XdsSilence {
                 program,
                 silent_seconds,
+                last_vchip_pts_90khz,
             } => {
                 if in_window(t_opt) {
                     let t = t_opt.unwrap_or(0.0);
+                    let since = last_vchip_pts_90khz
+                        .and_then(|lp| {
+                            rel_pts_for_program(&mut base_by_prog, &mut global_base, Some(*program), Some(lp))
+                        })
+                        .map(|s| format!(" since={s:.1}s"))
+                        .unwrap_or_default();
                     println!(
-                        "{:>9} ({:>6.1}s)  {ptag}XDS_SILENCE prog={program} silent={silent_seconds}s",
+                        "{:>9} ({:>6.1}s)  {ptag}XDS_SILENCE prog={program} silent={silent_seconds}s{since}",
+                        fmt_mmss(t),
+                        t
+                    );
+                }
+            }
+            CorpusEvent::XdsResumed {
+                program,
+                silent_seconds,
+                last_vchip_pts_90khz,
+            } => {
+                if in_window(t_opt) {
+                    let t = t_opt.unwrap_or(0.0);
+                    let since = last_vchip_pts_90khz
+                        .and_then(|lp| {
+                            rel_pts_for_program(&mut base_by_prog, &mut global_base, Some(*program), Some(lp))
+                        })
+                        .map(|s| format!(" gap={s:.1}s..{t:.1}s"))
+                        .unwrap_or_default();
+                    println!(
+                        "{:>9} ({:>6.1}s)  {ptag}XDS_RESUMED prog={program} silent={silent_seconds}s{since}",
                         fmt_mmss(t),
                         t
                     );

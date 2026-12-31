@@ -92,6 +92,14 @@ pub enum CorpusEvent {
     XdsSilence {
         program: u16,
         silent_seconds: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_vchip_pts_90khz: Option<u64>,
+    },
+    XdsResumed {
+        program: u16,
+        silent_seconds: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_vchip_pts_90khz: Option<u64>,
     },
     #[serde(untagged)]
     Wire(WireEvent),
@@ -385,17 +393,19 @@ pub fn read_records_tolerant(dir: impl AsRef<Path>) -> io::Result<(Vec<CorpusRec
     Ok((out, iter.was_truncated()))
 }
 
-/// Deterministic `XDS 0x01:0x05` V-Chip silence detector driven by 90 kHz MPEG-2 `pts_90khz`.
+/// Deterministic `XDS 0x01:0x05` V-Chip silence/resumption detector driven by 90 kHz `pts_90khz`.
 ///
-/// Shared by both offline `ingest` and live `capture` so `CorpusEvent::XdsSilence` is emitted
-/// identically across offline and live streams, strictly when `XDS 0x01:0x05` (V-Chip) goes
-/// quiet for at least `threshold_secs` in stream time—regardless of whether non-V-Chip XDS
-/// packets (e.g. Network Name / Program Name) keep arriving.
+/// Shared by both offline `ingest` and live `capture` so `CorpusEvent::XdsSilence` and
+/// `CorpusEvent::XdsResumed` are emitted identically across offline and live streams.
+/// Networks that drop their V-Chip packet stream during commercial breaks without transmitting
+/// `XDS = None` therefore still expose exact break entry (`last_vchip_pts_90khz`) and exact
+/// break exit (`XdsResumed.stream_time.pts_90khz`).
 #[derive(Debug)]
 pub struct VchipSilenceTracker {
     threshold_ticks: i64,
-    /// `(program, pid) -> vchip_count` for which `XdsSilence` has already been emitted.
-    emitted_at_count: HashMap<(u16, u16), u64>,
+    /// `(program, pid) -> (vchip_count, last_vchip_pts)` for streams currently in an active
+    /// silence episode (having emitted `XdsSilence` and awaiting resumption).
+    silent_since: HashMap<(u16, u16), (u64, u64)>,
 }
 
 impl Default for VchipSilenceTracker {
@@ -408,12 +418,12 @@ impl VchipSilenceTracker {
     pub fn new(threshold_secs: u64) -> Self {
         Self {
             threshold_ticks: (threshold_secs as i64) * 90_000,
-            emitted_at_count: HashMap::new(),
+            silent_since: HashMap::new(),
         }
     }
 
-    /// Inspects `demuxer.vchip_liveness()` and emits `CorpusEvent::XdsSilence` records for any
-    /// video PID whose `XDS 0x01:0x05` stream has been quiet for at least `threshold_secs`.
+    /// Inspects `demuxer.vchip_liveness()` and emits `XdsSilence` / `XdsResumed` records for any
+    /// video PID whose `XDS 0x01:0x05` stream goes quiet for `>= threshold_secs` or resumes.
     pub fn poll(
         &mut self,
         demuxer: &WireDemuxer,
@@ -443,12 +453,38 @@ impl VchipSilenceTracker {
         let mut out = Vec::new();
         for &v in snapshots {
             let key = (v.program, v.pid);
-            if self.emitted_at_count.get(&key) == Some(&v.vchip_count) {
-                continue;
+            if let Some(&(sil_count, sil_pts)) = self.silent_since.get(&key) {
+                if v.vchip_count > sil_count {
+                    self.silent_since.remove(&key);
+                    let total_dt = pts_delta_90khz(sil_pts, v.last_vchip_pts).max(0);
+                    let rec = CorpusRecord {
+                        session_id: session_id.to_string(),
+                        seq: *seq,
+                        observed_at_utc_ms,
+                        byte_offset,
+                        stream_time: StreamTime {
+                            pcr_90khz: v.pcr_90khz,
+                            pts_90khz: Some(v.last_vchip_pts),
+                        },
+                        stt_utc_ms: v.stt_utc_ms,
+                        program: Some(v.program),
+                        pid: Some(v.pid),
+                        event: CorpusEvent::XdsResumed {
+                            program: v.program,
+                            silent_seconds: (total_dt / 90_000) as u64,
+                            last_vchip_pts_90khz: Some(sil_pts),
+                        },
+                    };
+                    *seq += 1;
+                    out.push(rec);
+                } else {
+                    continue;
+                }
             }
+
             let dt_ticks = pts_delta_90khz(v.last_vchip_pts, v.latest_video_pts);
             if dt_ticks >= self.threshold_ticks {
-                self.emitted_at_count.insert(key, v.vchip_count);
+                self.silent_since.insert(key, (v.vchip_count, v.last_vchip_pts));
                 let rec = CorpusRecord {
                     session_id: session_id.to_string(),
                     seq: *seq,
@@ -464,6 +500,7 @@ impl VchipSilenceTracker {
                     event: CorpusEvent::XdsSilence {
                         program: v.program,
                         silent_seconds: (dt_ticks / 90_000) as u64,
+                        last_vchip_pts_90khz: Some(v.last_vchip_pts),
                     },
                 };
                 *seq += 1;
@@ -986,7 +1023,8 @@ mod tests {
             recs[0].event,
             CorpusEvent::XdsSilence {
                 program: 3,
-                silent_seconds: 30
+                silent_seconds: 30,
+                last_vchip_pts_90khz: Some(100_000),
             }
         );
 
@@ -997,9 +1035,28 @@ mod tests {
         };
         assert!(tracker.check_snapshots(&[s3], 3000, "s", &mut seq, None).is_empty());
 
+        // V-Chip resumes after 120s quiet -> emits XdsResumed stamped at resumption PTS!
+        let s_resume = VchipLiveness {
+            vchip_count: 2,
+            last_vchip_pts: 100_000 + 120 * 90_000,
+            latest_video_pts: 100_000 + 120 * 90_000,
+            ..s1
+        };
+        let resumed = tracker.check_snapshots(&[s_resume], 3500, "s", &mut seq, None);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].stream_time.pts_90khz, Some(100_000 + 120 * 90_000));
+        assert_eq!(
+            resumed[0].event,
+            CorpusEvent::XdsResumed {
+                program: 3,
+                silent_seconds: 120,
+                last_vchip_pts_90khz: Some(100_000),
+            }
+        );
+
         // New V-Chip arrives just before 33-bit wraparound; 31s later wraps cleanly past 0
         let s4 = VchipLiveness {
-            vchip_count: 2,
+            vchip_count: 3,
             last_vchip_pts: max_33 - 10 * 90_000,
             latest_video_pts: 21 * 90_000,
             ..s1
@@ -1010,7 +1067,8 @@ mod tests {
             recs2[0].event,
             CorpusEvent::XdsSilence {
                 program: 3,
-                silent_seconds: 31
+                silent_seconds: 31,
+                last_vchip_pts_90khz: Some(max_33 - 10 * 90_000),
             }
         );
     }

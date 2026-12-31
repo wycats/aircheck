@@ -68,6 +68,28 @@ pub struct Ac3Header {
     pub dialnorm2: Option<u8>,
 }
 
+impl Ac3Header {
+    /// Short ATSC A/52 bitstream mode (`bsmod`) label (`CM` = Complete Main, `VI` = Visually
+    /// Impaired / Audio Description, `HI` = Hearing Impaired, etc.).
+    pub fn bsmod_label(&self) -> &'static str {
+        match self.bsmod & 0x07 {
+            0 => "CM",
+            1 => "ME",
+            2 => "VI",
+            3 => "HI",
+            4 => "D",
+            5 => "C",
+            6 => "E",
+            _ => "VO",
+        }
+    }
+
+    /// Returns `true` when `bsmod == 2` (Visually Impaired / Audio Description).
+    pub fn is_audio_description(&self) -> bool {
+        (self.bsmod & 0x07) == 2
+    }
+}
+
 /// Lightweight bitreader over a byte slice.
 struct BitReader<'a> {
     data: &'a [u8],
@@ -216,17 +238,22 @@ mod tests {
         assert_eq!(h.dialnorm, 24);
         assert_eq!(h.dialnorm2, None);
 
-        // 2.0 (acmod=2, dsurmod=0, lfeon=0, dialnorm=27 = 0b11011)
+        // 2.0 (acmod=2, dsurmod=0, lfeon=0, dialnorm=27 = 0b11011, bsmod=2 VI/AD)
         // bits: 010 00 0 11011 00000 = 0100_0011 0110_0000 = 0x43 0x60
         let frame_20 = [
             0x0B, 0x77, 0x00, 0x00,
             0x14, // fscod=0, frmsizecod=20 (192 kbps)
-            0x40,
+            0x42, // bsid=8, bsmod=2 (VI / Audio Description)
             0x43, 0x60, 0x00, 0x00, 0x00, 0x00,
         ];
         let (h2, _) = parse_ac3_syncframe_header(&frame_20).expect("valid 2.0 AC-3");
         assert_eq!(h2.layout, "2.0");
         assert_eq!(h2.bitrate_kbps, Some(192));
         assert_eq!(h2.dialnorm, 27);
+        assert_eq!(h2.bsmod, 2);
+        assert_eq!(h2.bsmod_label(), "VI");
+        assert!(h2.is_audio_description());
+        assert_eq!(h.bsmod_label(), "CM");
+        assert!(!h.is_audio_description());
     }
 }
