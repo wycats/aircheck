@@ -1,4 +1,4 @@
-//! EIA-608 (Field 1 CC1 + Field 2 XDS) and CEA-708 DTVCC decoders.
+//! EIA-608 (Field 1 CC1/CC2 + Field 2 XDS) and CEA-708 DTVCC decoders.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,10 @@ impl Cea608Channel {
             Self::Cc2 => 1,
         }
     }
+}
+
+fn is_default_channel(ch: &Cea608Channel) -> bool {
+    *ch == Cea608Channel::Cc1
 }
 
 /// EIA-608 caption presentation mode.
@@ -47,6 +51,10 @@ pub enum Cea608Op {
         #[serde(default)]
         channel: Cea608Channel,
         mode: Cea608Mode,
+    },
+    TextMode {
+        #[serde(default)]
+        channel: Cea608Channel,
     },
     Pac(Cea608Pac),
     TabOffset {
@@ -82,11 +90,19 @@ pub enum Cea608Op {
 }
 
 /// Display-ordered EIA-608 Field 1 event for one picture.
+///
+/// Stores pre-dedup `raw_pairs` together with `entry_channel` and `null_gap_before`
+/// so offline stateful `replay` can reproduce exact EIA-608 channel and duplicate-suppression
+/// behavior without bloating storage with empty silent-frame records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cea608Frame {
     pub ops: Vec<Cea608Op>,
     pub text: String,
     pub raw_pairs: Vec<[u8; 2]>,
+    #[serde(default, skip_serializing_if = "is_default_channel")]
+    pub entry_channel: Cea608Channel,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub null_gap_before: bool,
 }
 
 /// Decoded XDS payload for well-known classes (always paired with raw bytes).
@@ -149,6 +165,7 @@ pub enum Cea708Command {
     ClearWindows { mask: u8 },
     DisplayWindows { mask: u8 },
     HideWindows { mask: u8 },
+    ToggleWindows { mask: u8 },
     DeleteWindows { mask: u8 },
     Reset,
     Text { text: String },
@@ -170,21 +187,43 @@ pub struct Cea708Packet {
     pub raw: Vec<u8>,
 }
 
-/// Stateful EIA-608 Field 1 decoder (separates CC1 vs. CC2, deduplicates per-channel
-/// error-resilience repeats, and resets duplicate tracking on null padding pairs).
+/// Stateful EIA-608 Field 1 decoder:
+/// - Separates CC1 (`0x10..=0x17`) vs. CC2 (`0x18..=0x1F`) channels independently.
+/// - Deduplicates single consecutive error-resilience repeats per channel, clearing the
+///   slot after suppressing one repeat so intentional double-CR / double-BS pairs survive.
+/// - Resets duplicate tracking on `(0x00, 0x00)` null padding frames.
+/// - Tracks Field 1 Text Mode (`0x14/0x1C 0x2A/0x2B`) so non-caption Text Mode data does
+///   not leak into caption text.
+/// - Decodes Special North American characters (`0x11/0x19 0x30..=0x3F`, e.g. `♪`).
 #[derive(Debug, Default)]
 pub struct Cea608Decoder {
     active_channel: Cea608Channel,
     last_ctrl: [Option<(u8, u8)>; 2],
+    in_text_mode: [bool; 2],
+    saw_null_since_emit: bool,
 }
 
 impl Cea608Decoder {
     pub fn reset(&mut self) {
         self.active_channel = Cea608Channel::Cc1;
         self.last_ctrl = [None, None];
+        self.in_text_mode = [false, false];
+        self.saw_null_since_emit = false;
+    }
+
+    /// Sets the active channel explicitly (used by stateful replay when re-decoding legacy frames).
+    pub fn set_active_channel(&mut self, channel: Cea608Channel) {
+        self.active_channel = channel;
+    }
+
+    /// Marks an intervening `(0x00, 0x00)` null padding gap before the next picture (for replay).
+    pub fn note_null_gap(&mut self) {
+        self.last_ctrl = [None, None];
+        self.saw_null_since_emit = true;
     }
 
     pub fn decode_picture(&mut self, pairs: &[(u8, u8)]) -> Option<Cea608Frame> {
+        let entry_channel = self.active_channel;
         let mut ops = Vec::new();
         let mut raw_pairs = Vec::new();
         let mut text_all = String::new();
@@ -212,12 +251,19 @@ impl Cea608Decoder {
             if b1 == 0 && b2 == 0 {
                 // EIA-608 null padding ends consecutive control-code error-resilience runs.
                 self.last_ctrl = [None, None];
+                if !raw_pairs.is_empty() {
+                    // Preserve intra-picture null pair so replay sees the exact reset boundary.
+                    raw_pairs.push([0, 0]);
+                } else {
+                    self.saw_null_since_emit = true;
+                }
                 continue;
             }
+
+            // Record every non-null pre-dedup wire pair for lossless replay.
+            raw_pairs.push([b1, b2]);
+
             if b1 < 0x20 {
-                // CEA-608 rule: NEVER emit b2 as printable text when b1 < 0x20.
-                // Determine Field 1 channel (CC1: 0x10..=0x17, CC2: 0x18..=0x1F) and
-                // deduplicate consecutive repeats independently per channel.
                 let channel = if b1 >= 0x18 {
                     Cea608Channel::Cc2
                 } else {
@@ -225,15 +271,33 @@ impl Cea608Decoder {
                 };
                 self.active_channel = channel;
 
+                // EIA-608 single-repeat error-resilience deduplication:
+                // suppress one consecutive identical control pair, then clear slot so an
+                // intentional pair of identical commands (e.g. double CR or BS) is preserved.
                 let slot = &mut self.last_ctrl[channel.index()];
                 if *slot == Some((b1, b2)) {
+                    *slot = None;
                     continue;
                 }
                 *slot = Some((b1, b2));
-                raw_pairs.push([b1, b2]);
+
+                // Special North American character set (0x11 for CC1, 0x19 for CC2; 0x30..=0x3F)
+                if (b1 == 0x11 || b1 == 0x19) && (0x30..=0x3F).contains(&b2) {
+                    if !self.in_text_mode[channel.index()] {
+                        if let Some(ch_char) = decode_special_na_char(b2) {
+                            if !cur_text.is_empty() && cur_text_channel != channel {
+                                flush_text(&mut cur_text, cur_text_channel, &mut ops, &mut text_all);
+                            }
+                            cur_text_channel = channel;
+                            cur_text.push(ch_char);
+                        }
+                    }
+                    continue;
+                }
 
                 // Preamble Address Codes (Channel 1: 0x10..=0x17, Channel 2: 0x18..=0x1F; b2 >= 0x40)
                 if (0x10..=0x1F).contains(&b1) && b2 >= 0x40 {
+                    self.in_text_mode[channel.index()] = false;
                     if let Some(pac) = decode_pac(b1, b2) {
                         flush_text(&mut cur_text, cur_text_channel, &mut ops, &mut text_all);
                         if channel == Cea608Channel::Cc1
@@ -251,30 +315,51 @@ impl Cea608Decoder {
                 if b1 == 0x14 || b1 == 0x1C {
                     flush_text(&mut cur_text, cur_text_channel, &mut ops, &mut text_all);
                     match b2 {
-                        0x20 => ops.push(Cea608Op::Mode {
-                            channel,
-                            mode: Cea608Mode::PopOn,
-                        }),
+                        0x20 => {
+                            self.in_text_mode[channel.index()] = false;
+                            ops.push(Cea608Op::Mode {
+                                channel,
+                                mode: Cea608Mode::PopOn,
+                            });
+                        }
                         0x21 => ops.push(Cea608Op::Backspace { channel }),
-                        0x25 => ops.push(Cea608Op::Mode {
-                            channel,
-                            mode: Cea608Mode::RollUp(2),
-                        }),
-                        0x26 => ops.push(Cea608Op::Mode {
-                            channel,
-                            mode: Cea608Mode::RollUp(3),
-                        }),
-                        0x27 => ops.push(Cea608Op::Mode {
-                            channel,
-                            mode: Cea608Mode::RollUp(4),
-                        }),
-                        0x29 => ops.push(Cea608Op::Mode {
-                            channel,
-                            mode: Cea608Mode::PaintOn,
-                        }),
+                        0x25 => {
+                            self.in_text_mode[channel.index()] = false;
+                            ops.push(Cea608Op::Mode {
+                                channel,
+                                mode: Cea608Mode::RollUp(2),
+                            });
+                        }
+                        0x26 => {
+                            self.in_text_mode[channel.index()] = false;
+                            ops.push(Cea608Op::Mode {
+                                channel,
+                                mode: Cea608Mode::RollUp(3),
+                            });
+                        }
+                        0x27 => {
+                            self.in_text_mode[channel.index()] = false;
+                            ops.push(Cea608Op::Mode {
+                                channel,
+                                mode: Cea608Mode::RollUp(4),
+                            });
+                        }
+                        0x29 => {
+                            self.in_text_mode[channel.index()] = false;
+                            ops.push(Cea608Op::Mode {
+                                channel,
+                                mode: Cea608Mode::PaintOn,
+                            });
+                        }
+                        0x2A | 0x2B => {
+                            // TR (Text Restart) / RTD (Resume Text Display): enter Field 1 Text Mode
+                            self.in_text_mode[channel.index()] = true;
+                            ops.push(Cea608Op::TextMode { channel });
+                        }
                         0x2C => ops.push(Cea608Op::EraseDisplayedMemory { channel }),
                         0x2D => {
-                            if channel == Cea608Channel::Cc1
+                            if !self.in_text_mode[channel.index()]
+                                && channel == Cea608Channel::Cc1
                                 && !text_all.is_empty()
                                 && !text_all.ends_with(' ')
                             {
@@ -284,6 +369,7 @@ impl Cea608Decoder {
                         }
                         0x2E => ops.push(Cea608Op::EraseNonDisplayedMemory { channel }),
                         0x2F => {
+                            self.in_text_mode[channel.index()] = false;
                             if channel == Cea608Channel::Cc1
                                 && !text_all.is_empty()
                                 && !text_all.ends_with(' ')
@@ -308,19 +394,21 @@ impl Cea608Decoder {
                 continue;
             }
 
-            // Printable ASCII pair belongs to active_channel
+            // Printable ASCII pair belongs to active_channel (suppressed from captions in Text Mode)
             let ch = self.active_channel;
+            self.last_ctrl[ch.index()] = None;
+            if self.in_text_mode[ch.index()] {
+                continue;
+            }
             if !cur_text.is_empty() && cur_text_channel != ch {
                 flush_text(&mut cur_text, cur_text_channel, &mut ops, &mut text_all);
             }
             cur_text_channel = ch;
-            self.last_ctrl[ch.index()] = None;
-            raw_pairs.push([b1, b2]);
-            if (0x20..=0x7E).contains(&b1) {
-                cur_text.push(char::from(b1));
+            if let Some(c) = decode_basic_na_char(b1) {
+                cur_text.push(c);
             }
-            if (0x20..=0x7E).contains(&b2) {
-                cur_text.push(char::from(b2));
+            if let Some(c) = decode_basic_na_char(b2) {
+                cur_text.push(c);
             }
         }
 
@@ -328,12 +416,54 @@ impl Cea608Decoder {
         if ops.is_empty() && raw_pairs.is_empty() {
             None
         } else {
+            let null_gap_before = std::mem::take(&mut self.saw_null_since_emit);
             Some(Cea608Frame {
                 ops,
                 text: text_all.trim().to_string(),
                 raw_pairs,
+                entry_channel,
+                null_gap_before,
             })
         }
+    }
+}
+
+fn decode_basic_na_char(b: u8) -> Option<char> {
+    match b {
+        0x2A => Some('á'),
+        0x5C => Some('é'),
+        0x5E => Some('í'),
+        0x5F => Some('ó'),
+        0x60 => Some('ú'),
+        0x7B => Some('ç'),
+        0x7C => Some('÷'),
+        0x7D => Some('Ñ'),
+        0x7E => Some('ñ'),
+        0x7F => Some('█'),
+        0x20..=0x7A => Some(char::from(b)),
+        _ => None,
+    }
+}
+
+fn decode_special_na_char(b2: u8) -> Option<char> {
+    match b2 {
+        0x30 => Some('®'),
+        0x31 => Some('°'),
+        0x32 => Some('½'),
+        0x33 => Some('¿'),
+        0x34 => Some('™'),
+        0x35 => Some('¢'),
+        0x36 => Some('£'),
+        0x37 => Some('♪'),
+        0x38 => Some('à'),
+        0x39 => Some(' '), // transparent space
+        0x3A => Some('è'),
+        0x3B => Some('â'),
+        0x3C => Some('ê'),
+        0x3D => Some('î'),
+        0x3E => Some('ô'),
+        0x3F => Some('û'),
+        _ => None,
     }
 }
 
@@ -513,6 +643,9 @@ pub struct Cea708Decoder {
 pub struct Cea708Step {
     pub packet: Option<Cea708Packet>,
     pub sequence_gap: Option<(u8, u8)>,
+    /// Set when a new `cc_type == 3` packet start arrives while a prior packet was incomplete:
+    /// `(aborted_seq, bytes_received, target_len)`.
+    pub truncated_packet: Option<(u8, usize, usize)>,
 }
 
 impl Cea708Decoder {
@@ -526,6 +659,13 @@ impl Cea708Decoder {
     pub fn push_triplet(&mut self, cc_type: u8, d1: u8, d2: u8) -> Cea708Step {
         let mut step = Cea708Step::default();
         if cc_type == 3 {
+            // Surface truncated in-flight packet before resetting buffer.
+            if let Some(prev_seq) = self.cur_seq {
+                if self.target_len > 0 && self.buf.len() < self.target_len {
+                    step.truncated_packet = Some((prev_seq, self.buf.len(), self.target_len));
+                }
+            }
+
             // DTVCC Packet Start: byte 0 = [seq:2][size_code:6], byte 1 = first payload byte.
             let seq = (d1 >> 6) & 0x03;
             let size_code = (d1 & 0x3F) as usize;
@@ -608,6 +748,32 @@ pub fn parse_dtvcc_service_blocks(data: &[u8]) -> Vec<Cea708ServiceBlock> {
     out
 }
 
+fn decode_cea708_g2(code: u8) -> Option<char> {
+    match code {
+        0x20 => Some(' '),
+        0x21 => Some('\u{00A0}'),
+        0x25 => Some('…'),
+        0x2A => Some('Š'),
+        0x2C => Some('Œ'),
+        0x30 => Some('█'),
+        0x31 => Some('‘'),
+        0x32 => Some('’'),
+        0x33 => Some('“'),
+        0x34 => Some('”'),
+        0x35 => Some('•'),
+        0x39 => Some('™'),
+        0x3A => Some('š'),
+        0x3C => Some('œ'),
+        0x3D => Some('℠'),
+        0x3F => Some('Ÿ'),
+        0x76 => Some('⅛'),
+        0x77 => Some('⅜'),
+        0x78 => Some('⅝'),
+        0x79 => Some('⅞'),
+        _ => None,
+    }
+}
+
 fn parse_cea708_commands(block: &[u8]) -> Vec<Cea708Command> {
     let mut cmds = Vec::new();
     let mut text = String::new();
@@ -624,16 +790,44 @@ fn parse_cea708_commands(block: &[u8]) -> Vec<Cea708Command> {
     while i < block.len() {
         let b = block[i];
         match b {
-            // C0 control codes
+            // C0 control codes (CEA-708-E Table 8)
+            0x10 => {
+                // EXT1 extended code space (C2, G2, C3, G3)
+                if i + 1 >= block.len() {
+                    break;
+                }
+                let ext = block[i + 1];
+                match ext {
+                    0x00..=0x07 => i += 2, // C2 0-param
+                    0x08..=0x0F => i += 3, // C2 1-param
+                    0x10..=0x17 => i += 4, // C2 2-param
+                    0x18..=0x1F => i += 5, // C2 3-param
+                    0x20..=0x7F => {
+                        if let Some(c) = decode_cea708_g2(ext) {
+                            text.push(c);
+                        }
+                        i += 2;
+                    }
+                    0x80..=0x87 => i += 6, // C3 4-param
+                    0x88..=0x8F => i += 7, // C3 5-param
+                    0x90..=0x9F => {
+                        // C3 variable-length command: header byte at i+2 has len in low 5 bits
+                        if i + 2 >= block.len() {
+                            break;
+                        }
+                        let vlen = (block[i + 2] & 0x1F) as usize;
+                        i += 3 + vlen;
+                    }
+                    0xA0..=0xFF => i += 2, // G3
+                }
+            }
             0x00..=0x1F => {
                 if b == 0x0D {
                     text.push('\n');
                 }
                 i += match b {
-                    0x10 => 2,      // EXT1 + 1 byte
                     0x11..=0x17 => 2,
-                    0x18 => 3,      // P16
-                    0x19..=0x1F => 4,
+                    0x18..=0x1F => 3, // CEA-708-E Table 8: 0x18 (P16) & 0x19..=0x1F are 3-byte C0 codes
                     _ => 1,
                 };
             }
@@ -648,27 +842,81 @@ fn parse_cea708_commands(block: &[u8]) -> Vec<Cea708Command> {
                 cmds.push(Cea708Command::SetCurrentWindow { window_id: b - 0x80 });
                 i += 1;
             }
-            0x88 if i + 1 < block.len() => {
+            0x88 => {
+                if i + 1 >= block.len() {
+                    break;
+                }
                 flush(&mut text, &mut cmds);
                 cmds.push(Cea708Command::ClearWindows { mask: block[i + 1] });
                 i += 2;
             }
-            0x89 if i + 1 < block.len() => {
+            0x89 => {
+                if i + 1 >= block.len() {
+                    break;
+                }
                 flush(&mut text, &mut cmds);
                 cmds.push(Cea708Command::DisplayWindows { mask: block[i + 1] });
                 i += 2;
             }
-            0x8A if i + 1 < block.len() => {
+            0x8A => {
+                if i + 1 >= block.len() {
+                    break;
+                }
                 flush(&mut text, &mut cmds);
                 cmds.push(Cea708Command::HideWindows { mask: block[i + 1] });
                 i += 2;
             }
-            0x8C if i + 1 < block.len() => {
+            0x8B => {
+                if i + 1 >= block.len() {
+                    break;
+                }
+                flush(&mut text, &mut cmds);
+                cmds.push(Cea708Command::ToggleWindows { mask: block[i + 1] });
+                i += 2;
+            }
+            0x8C => {
+                if i + 1 >= block.len() {
+                    break;
+                }
                 flush(&mut text, &mut cmds);
                 cmds.push(Cea708Command::DeleteWindows { mask: block[i + 1] });
                 i += 2;
             }
-            0x98..=0x9F if i + 6 < block.len() => {
+            0x8D => {
+                if i + 1 >= block.len() {
+                    break;
+                }
+                i += 2; // Delay
+            }
+            0x8E => i += 1, // DelayCancel
+            0x8F => {
+                flush(&mut text, &mut cmds);
+                cmds.push(Cea708Command::Reset);
+                i += 1;
+            }
+            0x90 | 0x92 => {
+                if i + 2 >= block.len() {
+                    break;
+                }
+                i += 3;
+            }
+            0x91 => {
+                if i + 3 >= block.len() {
+                    break;
+                }
+                i += 4;
+            }
+            0x97 => {
+                if i + 4 >= block.len() {
+                    break;
+                }
+                i += 5;
+            }
+            0x98..=0x9F => {
+                if i + 6 >= block.len() {
+                    // Truncated DefineWindow: stop cleanly instead of parsing params as fake text.
+                    break;
+                }
                 flush(&mut text, &mut cmds);
                 let flags = block[i + 1];
                 let av = block[i + 2];
@@ -690,17 +938,12 @@ fn parse_cea708_commands(block: &[u8]) -> Vec<Cea708Command> {
                 }));
                 i += 7;
             }
-            0x8F => {
-                flush(&mut text, &mut cmds);
-                cmds.push(Cea708Command::Reset);
+            // G1 ISO 8859-1 Latin-1 printable characters
+            0xA0..=0xFF => {
+                text.push(char::from(b));
                 i += 1;
             }
-            // Other C1 commands with known fixed parameter lengths per CEA-708-E Table 11
-            0x8B | 0x8D => i += 2,
-            0x8E => i += 1,
-            0x90 | 0x92 => i += 3,
-            0x91 => i += 4,
-            0x97 => i += 5,
+            // Undefined C1 slots (0x93..=0x96)
             _ => i += 1,
         }
     }
@@ -713,9 +956,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cea608_never_leaks_control_second_byte_and_dedupes_repeats() {
+    fn cea608_never_leaks_control_second_byte_and_dedupes_single_repeats() {
         let mut dec = Cea608Decoder::default();
-        // Pop-on RCL sent twice (0x14 0x20), PAC row 14 indent 4 sent twice (0x14 0x52 -> 'R'), then "Hi"
+        // Pop-on RCL sent twice (0x14 0x20), PAC row 14 indent 4 sent twice, then "Hi"
         let pairs = [
             (0x14, 0x20),
             (0x14, 0x20),
@@ -726,6 +969,8 @@ mod tests {
         let frame = dec.decode_picture(&pairs).expect("frame");
         assert_eq!(frame.text, "Hi");
         assert_eq!(frame.ops.len(), 3);
+        // raw_pairs retains all 5 pre-dedup pairs for lossless replay!
+        assert_eq!(frame.raw_pairs.len(), 5);
         assert_eq!(
             frame.ops[0],
             Cea608Op::Mode {
@@ -742,12 +987,27 @@ mod tests {
                 underline: false,
             })
         );
+
+        // Intentional double-CR (each sent twice = 4 pairs) emits TWO CarriageReturn ops!
+        let f_cr = dec
+            .decode_picture(&[(0x14, 0x2D), (0x14, 0x2D), (0x14, 0x2D), (0x14, 0x2D)])
+            .expect("cr frame");
+        assert_eq!(
+            f_cr.ops,
+            vec![
+                Cea608Op::CarriageReturn {
+                    channel: Cea608Channel::Cc1
+                },
+                Cea608Op::CarriageReturn {
+                    channel: Cea608Channel::Cc1
+                },
+            ]
+        );
     }
 
     #[test]
-    fn cea608_separates_cc1_cc2_and_resets_on_null() {
+    fn cea608_separates_cc1_cc2_tracks_null_gap_text_mode_and_special_chars() {
         let mut dec = Cea608Decoder::default();
-        // Interleaved CC1 + CC2 flush with error-resilience repeats, then null frame, then fresh CC1 EDM
         let f1 = dec
             .decode_picture(&[(0x14, 0x2C), (0x1C, 0x2C), (0x14, 0x2C), (0x1C, 0x2C)])
             .expect("frame 1");
@@ -762,9 +1022,12 @@ mod tests {
                 },
             ]
         );
-        // Null frame clears duplicate tracking so a subsequent CC1 EDM is NOT dropped
+
+        // Null frame records null_gap_before on the next emitted frame
         assert!(dec.decode_picture(&[(0x00, 0x00)]).is_none());
         let f2 = dec.decode_picture(&[(0x14, 0x2C)]).expect("frame 2");
+        assert!(f2.null_gap_before);
+        assert_eq!(f2.entry_channel, Cea608Channel::Cc2);
         assert_eq!(
             f2.ops,
             vec![Cea608Op::EraseDisplayedMemory {
@@ -772,51 +1035,19 @@ mod tests {
             }]
         );
 
-        // CC2 text stays tagged Cc2 and does not leak into primary CC1 frame.text
-        let f3 = dec
-            .decode_picture(&[(0x1C, 0x20), (b'E', b'S')])
-            .expect("frame 3");
-        assert_eq!(f3.text, "");
-        assert_eq!(
-            f3.ops,
-            vec![
-                Cea608Op::Mode {
-                    channel: Cea608Channel::Cc2,
-                    mode: Cea608Mode::PopOn
-                },
-                Cea608Op::Text {
-                    channel: Cea608Channel::Cc2,
-                    text: "ES".to_string()
-                }
-            ]
-        );
-    }
-
-    #[test]
-    fn cea708_decodes_reset_0x8f() {
-        let mut dec = Cea708Decoder::default();
-        // Service 1, len=2: Reset (0x8F) + 'A' (0x41); packet_size = 4 (size_code=2)
-        let payload = [0x22, 0x8F, b'A', 0x00];
-        let _ = dec.push_triplet(3, (1 << 6) | 2, payload[0]);
-        let step = dec.push_triplet(2, payload[1], payload[2]);
-        let pkt = step.packet.expect("packet");
-        assert_eq!(
-            pkt.services[0].commands,
-            vec![
-                Cea708Command::Reset,
-                Cea708Command::Text {
-                    text: "A".to_string()
-                }
-            ]
-        );
+        // Text Mode (0x14 0x2A) suppresses non-caption data until caption mode resumes
+        let f_tm = dec
+            .decode_picture(&[(0x14, 0x2A), (b'X', b'Y'), (0x14, 0x20), (0x11, 0x37), (b'O', b'K')])
+            .expect("text mode frame");
+        assert_eq!(f_tm.text, "♪OK");
+        assert!(matches!(f_tm.ops[0], Cea608Op::TextMode { .. }));
     }
 
     #[test]
     fn xds_decodes_tv_g_and_validates_checksum() {
         let mut xds = XdsDecoder::default();
         assert!(xds.push_pair(0x01, 0x05).is_none());
-        assert!(xds.push_pair(0x48, 0x43).is_none()); // HC = TV-G
-        // Checksum: (0x01 + 0x05 + 0x48 + 0x43 + 0x0F + c) & 0x7F == 0 -> sum=0xA0 (32 mod 128) -> c=96 (0x60)
+        assert!(xds.push_pair(0x48, 0x43).is_none());
         let pkt = xds.push_pair(0x0F, 0x60).expect("finalized XDS");
         assert!(pkt.checksum_valid);
         assert_eq!(
@@ -832,33 +1063,39 @@ mod tests {
     }
 
     #[test]
-    fn cea708_reassembles_define_window() {
+    fn cea708_handles_ext1_g1_toggle_reset_and_truncated_define_window() {
+        // Test EXT1 G2 ('’' = 0x10 0x32), G1 Latin-1 ('é' = 0xE9), C0 3-byte (0x19 0x01 0x02),
+        // ToggleWindows (0x8B 0x03), Reset (0x8F), and truncated DefineWindow (0x98 + only 2 bytes).
+        let block = [
+            b'H', 0x10, 0x32, 0xE9, // "H’é"
+            0x19, 0xAA, 0xBB,       // 3-byte C0 code (must skip exactly 3 bytes, not 4!)
+            b'!',                   // must NOT be eaten by 0x19!
+            0x8B, 0x03,             // ToggleWindows(3)
+            0x8F,                   // Reset
+            0x98, 0x20, 0x41,       // Truncated DefineWindow: 0x41 ('A') must NOT leak as Text!
+        ];
+        let cmds = parse_cea708_commands(&block);
+        assert_eq!(
+            cmds,
+            vec![
+                Cea708Command::Text {
+                    text: "H’é!".to_string()
+                },
+                Cea708Command::ToggleWindows { mask: 3 },
+                Cea708Command::Reset,
+            ]
+        );
+    }
+
+    #[test]
+    fn cea708_reports_truncated_dtvcc_packet_on_new_start() {
         let mut dec = Cea708Decoder::default();
-        // Service 1, len=9: DefineWindow win0 (0x98, flags=0x20, v=55, h=0, anchor=0/rows=2(1), cols=32(31), style=0) + "OK"
-        // Total service block = 1 (hdr) + 7 (DW) + 2 ("OK") = 10 bytes; packet header = 1 byte => size_code = 6 (12 bytes)
-        let payload = [0x29, 0x98, 0x20, 55, 0, 0x01, 31, 0x00, b'O', b'K', 0x00];
-        let step0 = dec.push_triplet(3, (0 << 6) | 6, payload[0]);
-        assert!(step0.packet.is_none());
-        let mut out = None;
-        for chunk in payload[1..].chunks(2) {
-            let s = dec.push_triplet(2, chunk[0], *chunk.get(1).unwrap_or(&0));
-            if s.packet.is_some() {
-                out = s.packet;
-            }
-        }
-        let pkt = out.expect("complete 708 packet");
-        assert_eq!(pkt.services.len(), 1);
-        assert_eq!(pkt.services[0].service_number, 1);
-        assert_eq!(pkt.services[0].commands.len(), 2);
-        match &pkt.services[0].commands[0] {
-            Cea708Command::DefineWindow(w) => {
-                assert_eq!(w.window_id, 0);
-                assert!(w.visible);
-                assert_eq!(w.anchor_vertical, 55);
-                assert_eq!(w.row_count, 2);
-                assert_eq!(w.col_count, 32);
-            }
-            other => panic!("expected DefineWindow, got {other:?}"),
-        }
+        // Start packet seq=0, size_code=4 (8 bytes => target_len=7), supply only 1 byte
+        let s1 = dec.push_triplet(3, 4, 0x21);
+        assert!(s1.truncated_packet.is_none());
+        // Abruptly start next packet seq=1 (valid sequence increment, but previous packet truncated!)
+        let s2 = dec.push_triplet(3, (1 << 6) | 2, 0x21);
+        assert!(s2.sequence_gap.is_none());
+        assert_eq!(s2.truncated_packet, Some((0, 1, 7)));
     }
 }

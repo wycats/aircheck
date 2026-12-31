@@ -103,7 +103,7 @@ pub fn parse_tvct(section: &[u8]) -> Option<PsipTvct> {
         return None;
     }
     let section_length = ((u16::from(section[1] & 0x0F) << 8) | u16::from(section[2])) as usize;
-    if section.len() < 3 + section_length {
+    if section.len() < 3 + section_length || section_length < 11 {
         return None;
     }
     let end = 3 + section_length - 4;
@@ -156,7 +156,7 @@ pub fn parse_mgt(section: &[u8]) -> Option<PsipMgt> {
         return None;
     }
     let section_length = ((u16::from(section[1] & 0x0F) << 8) | u16::from(section[2])) as usize;
-    if section.len() < 3 + section_length {
+    if section.len() < 3 + section_length || section_length < 12 {
         return None;
     }
     let end = 3 + section_length - 4;
@@ -199,7 +199,7 @@ pub fn parse_eit(section: &[u8]) -> Option<PsipEit> {
         return None;
     }
     let section_length = ((u16::from(section[1] & 0x0F) << 8) | u16::from(section[2])) as usize;
-    if section.len() < 3 + section_length {
+    if section.len() < 3 + section_length || section_length < 11 {
         return None;
     }
     let end = 3 + section_length - 4;

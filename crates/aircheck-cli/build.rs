@@ -3,6 +3,12 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-env-changed=AIRCHECK_GIT_SHA");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    if let Ok(head) = std::fs::read_to_string("../../.git/HEAD") {
+        if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
+            println!("cargo:rerun-if-changed=../../.git/{ref_path}");
+            println!("cargo:rerun-if-changed=../../.git/packed-refs");
+        }
+    }
 
     let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
     let sha = std::env::var("AIRCHECK_GIT_SHA")

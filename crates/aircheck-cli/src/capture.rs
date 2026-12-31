@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use aircheck_corpus::{
     CaptureScope, CorpusEvent, CorpusRecord, CorpusSink, JsonlZstdSink, SCHEMA_VERSION,
-    SessionEndReason, SessionManifest, SourceKind,
+    SessionEndReason, SessionManifest, SourceKind, VchipSilenceTracker,
 };
 use aircheck_tuner::{
     AutoFilterMode, FULL_MUX_FILTER, HdHomeRunClient, TelemetryPoller, TunerError,
@@ -361,16 +360,14 @@ pub fn run_capture_session(
     };
 
     let mut demuxer = WireDemuxer::new();
+    let mut vchip_tracker = VchipSilenceTracker::default();
     let mut wire_events = Vec::new();
     let session_start = Instant::now();
     let deadline = session_start + Duration::from_secs(duration_secs);
     let mut end_reason = SessionEndReason::DurationReached;
     let mut total_bytes = 0u64;
     let mut transport_errors = 0u64;
-    let mut last_xds_check = Instant::now();
-    let mut xds_prev_counts: HashMap<u16, u64> = HashMap::new();
-    let mut xds_last_alive: HashMap<u16, Instant> = HashMap::new();
-    let mut xds_silence_emitted: HashMap<u16, bool> = HashMap::new();
+    let mut last_flush = Instant::now();
     let mut pkt_buf = vec![0u8; 65536];
     let mut consecutive_udp_timeouts = 0u32;
     let mut warned_udp_stall = false;
@@ -401,6 +398,9 @@ pub fn run_capture_session(
                         let cr = CorpusRecord::from_wire(session_id.clone(), seq, Some(now_ms), rec);
                         sink.write_record(&cr).map_err(TunerError::Io)?;
                         seq += 1;
+                    }
+                    for srec in vchip_tracker.poll(&demuxer, &session_id, &mut seq, Some(now_ms)) {
+                        sink.write_record(&srec).map_err(TunerError::Io)?;
                     }
                 }
                 Ok(_) => {}
@@ -465,6 +465,9 @@ pub fn run_capture_session(
                         sink.write_record(&cr).map_err(TunerError::Io)?;
                         seq += 1;
                     }
+                    for srec in vchip_tracker.poll(&demuxer, &session_id, &mut seq, Some(now_ms)) {
+                        sink.write_record(&srec).map_err(TunerError::Io)?;
+                    }
                 }
                 Err(e) => {
                     eprintln!("HTTP stream read error: {e}");
@@ -498,41 +501,9 @@ pub fn run_capture_session(
             }
         }
 
-        // Periodic XDS liveness check + crash-safe zstd frame flush every 15s.
-        if last_xds_check.elapsed() >= Duration::from_secs(15) {
-            let now = Instant::now();
-            last_xds_check = now;
-            let now_ms = now_utc_ms();
-
-            for (prog, cnt) in demuxer.xds_valid_counts() {
-                let prev = xds_prev_counts.insert(prog, cnt).unwrap_or(0);
-                if cnt > prev {
-                    xds_last_alive.insert(prog, now);
-                    xds_silence_emitted.insert(prog, false);
-                } else if let Some(&alive_at) = xds_last_alive.get(&prog) {
-                    let silent_secs = now.duration_since(alive_at).as_secs();
-                    if silent_secs >= 30 && !xds_silence_emitted.get(&prog).copied().unwrap_or(false)
-                    {
-                        xds_silence_emitted.insert(prog, true);
-                        sink.write_record(&CorpusRecord {
-                            session_id: session_id.clone(),
-                            seq,
-                            observed_at_utc_ms: Some(now_ms),
-                            byte_offset: demuxer.byte_offset(),
-                            stream_time: StreamTime::default(),
-                            stt_utc_ms: None,
-                            program: Some(prog),
-                            pid: None,
-                            event: CorpusEvent::XdsSilence {
-                                program: prog,
-                                silent_seconds: silent_secs,
-                            },
-                        })
-                        .map_err(TunerError::Io)?;
-                        seq += 1;
-                    }
-                }
-            }
+        // Periodic crash-safe zstd frame flush every 15s (even during quiet periods).
+        if last_flush.elapsed() >= Duration::from_secs(15) {
+            last_flush = Instant::now();
             sink.flush().map_err(TunerError::Io)?;
         }
     }

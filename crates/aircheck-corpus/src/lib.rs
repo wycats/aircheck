@@ -6,17 +6,21 @@
 //! `flush_interval`, so an unexpected crash, OOM, or `SIGKILL` never renders earlier records
 //! in the session unreadable.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use aircheck_wire::{
-    Cea608Decoder, Cea708Packet, StreamTime, WireEvent, WireRecord, XdsPacket,
+    Cea608Channel, Cea608Decoder, Cea708Packet, StreamTime, VchipLiveness, WireDemuxer, WireEvent,
+    WireRecord, XdsPacket,
     ac3::parse_ac3_syncframe_header,
     captions::{decode_xds_payload, parse_dtvcc_service_blocks},
+    mpeg2::parse_dtg1_afd,
     psi::{parse_pat, parse_pmt, parse_scte35},
     psip::{parse_eit, parse_ett, parse_mgt, parse_stt, parse_tvct},
+    pts_delta_90khz,
 };
 use serde::{Deserialize, Serialize};
 
@@ -381,6 +385,95 @@ pub fn read_records_tolerant(dir: impl AsRef<Path>) -> io::Result<(Vec<CorpusRec
     Ok((out, iter.was_truncated()))
 }
 
+/// Deterministic `XDS 0x01:0x05` V-Chip silence detector driven by 90 kHz MPEG-2 `pts_90khz`.
+///
+/// Shared by both offline `ingest` and live `capture` so `CorpusEvent::XdsSilence` is emitted
+/// identically across offline and live streams, strictly when `XDS 0x01:0x05` (V-Chip) goes
+/// quiet for at least `threshold_secs` in stream time—regardless of whether non-V-Chip XDS
+/// packets (e.g. Network Name / Program Name) keep arriving.
+#[derive(Debug)]
+pub struct VchipSilenceTracker {
+    threshold_ticks: i64,
+    /// `(program, pid) -> vchip_count` for which `XdsSilence` has already been emitted.
+    emitted_at_count: HashMap<(u16, u16), u64>,
+}
+
+impl Default for VchipSilenceTracker {
+    fn default() -> Self {
+        Self::new(30)
+    }
+}
+
+impl VchipSilenceTracker {
+    pub fn new(threshold_secs: u64) -> Self {
+        Self {
+            threshold_ticks: (threshold_secs as i64) * 90_000,
+            emitted_at_count: HashMap::new(),
+        }
+    }
+
+    /// Inspects `demuxer.vchip_liveness()` and emits `CorpusEvent::XdsSilence` records for any
+    /// video PID whose `XDS 0x01:0x05` stream has been quiet for at least `threshold_secs`.
+    pub fn poll(
+        &mut self,
+        demuxer: &WireDemuxer,
+        session_id: &str,
+        seq: &mut u64,
+        observed_at_utc_ms: Option<i64>,
+    ) -> Vec<CorpusRecord> {
+        let snapshots = demuxer.vchip_liveness();
+        self.check_snapshots(
+            &snapshots,
+            demuxer.byte_offset(),
+            session_id,
+            seq,
+            observed_at_utc_ms,
+        )
+    }
+
+    /// Pure core check accepting explicit `VchipLiveness` snapshots (easy to unit-test).
+    pub fn check_snapshots(
+        &mut self,
+        snapshots: &[VchipLiveness],
+        byte_offset: u64,
+        session_id: &str,
+        seq: &mut u64,
+        observed_at_utc_ms: Option<i64>,
+    ) -> Vec<CorpusRecord> {
+        let mut out = Vec::new();
+        for &v in snapshots {
+            let key = (v.program, v.pid);
+            if self.emitted_at_count.get(&key) == Some(&v.vchip_count) {
+                continue;
+            }
+            let dt_ticks = pts_delta_90khz(v.last_vchip_pts, v.latest_video_pts);
+            if dt_ticks >= self.threshold_ticks {
+                self.emitted_at_count.insert(key, v.vchip_count);
+                let rec = CorpusRecord {
+                    session_id: session_id.to_string(),
+                    seq: *seq,
+                    observed_at_utc_ms,
+                    byte_offset,
+                    stream_time: StreamTime {
+                        pcr_90khz: v.pcr_90khz,
+                        pts_90khz: Some(v.latest_video_pts),
+                    },
+                    stt_utc_ms: v.stt_utc_ms,
+                    program: Some(v.program),
+                    pid: Some(v.pid),
+                    event: CorpusEvent::XdsSilence {
+                        program: v.program,
+                        silent_seconds: (dt_ticks / 90_000) as u64,
+                    },
+                };
+                *seq += 1;
+                out.push(rec);
+            }
+        }
+        out
+    }
+}
+
 /// Summary returned by `replay_session`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayStats {
@@ -402,6 +495,10 @@ pub fn replay_session(
 }
 
 /// Re-decodes an archived corpus session with explicit overwrite control.
+///
+/// Maintains per-`(program, pid)` stateful `Cea608Decoder` instances across frames (resetting
+/// on wire `Discontinuity` records and honoring `entry_channel` and `null_gap_before`) so CC2
+/// state, Field 1 Text Mode, and cross-frame duplicate suppression replay faithfully.
 pub fn replay_session_with_options(
     src_dir: impl AsRef<Path>,
     dst_dir: impl AsRef<Path>,
@@ -422,23 +519,69 @@ pub fn replay_session_with_options(
         truncated_input: false,
     };
 
+    // Per-(program, pid) stateful EIA-608 decoder + last observed PTS (for legacy gap fallback).
+    let mut cea608_state: HashMap<(Option<u16>, Option<u16>), (Cea608Decoder, Option<u64>)> =
+        HashMap::new();
+
     for item in &mut iter {
         let mut rec = item?;
         stats.total_records += 1;
+        let rec_prog = rec.program;
+        let rec_pid = rec.pid;
+        let rec_pts = rec.stream_time.pts_90khz;
         match &mut rec.event {
             CorpusEvent::SessionStarted {
                 parser_version: pv, ..
             } => {
                 *pv = parser_version.to_string();
             }
+            CorpusEvent::Wire(WireEvent::Discontinuity { .. }) => {
+                if let Some(pid) = rec_pid {
+                    for ((_, p), (dec, last_pts)) in &mut cea608_state {
+                        if *p == Some(pid) {
+                            dec.reset();
+                            *last_pts = None;
+                        }
+                    }
+                } else {
+                    for (dec, last_pts) in cea608_state.values_mut() {
+                        dec.reset();
+                        *last_pts = None;
+                    }
+                }
+            }
             CorpusEvent::Wire(orig) => {
-                if let Some(redecoded) = redecode_wire_event(orig) {
+                let redecoded = match &*orig {
+                    WireEvent::Cea608Frame(frame) => {
+                        let (dec, last_pts) =
+                            cea608_state.entry((rec_prog, rec_pid)).or_default();
+                        if frame.entry_channel == Cea608Channel::Cc2 {
+                            dec.set_active_channel(Cea608Channel::Cc2);
+                        }
+                        let legacy_pts_gap = match (*last_pts, rec_pts) {
+                            (Some(prev), Some(cur)) => pts_delta_90khz(prev, cur) > 6_000,
+                            _ => false,
+                        };
+                        if frame.null_gap_before || legacy_pts_gap {
+                            dec.note_null_gap();
+                        }
+                        if let Some(p) = rec_pts {
+                            *last_pts = Some(p);
+                        }
+                        let pairs: Vec<(u8, u8)> =
+                            frame.raw_pairs.iter().map(|p| (p[0], p[1])).collect();
+                        dec.decode_picture(&pairs).map(WireEvent::Cea608Frame)
+                    }
+                    other => redecode_stateless_wire_event(other),
+                };
+
+                if let Some(redecoded) = redecoded {
                     stats.redecoded_wire_events += 1;
                     if &redecoded != orig {
                         stats.changed_events += 1;
                     }
                     *orig = redecoded;
-                } else if !matches!(orig, WireEvent::Discontinuity { .. }) {
+                } else {
                     stats.skipped_wire_events += 1;
                 }
             }
@@ -453,7 +596,7 @@ pub fn replay_session_with_options(
     Ok(stats)
 }
 
-fn redecode_wire_event(event: &WireEvent) -> Option<WireEvent> {
+fn redecode_stateless_wire_event(event: &WireEvent) -> Option<WireEvent> {
     match event {
         WireEvent::PatChanged { raw, .. } => parse_pat(&raw.0).map(|table| WireEvent::PatChanged {
             table,
@@ -504,29 +647,18 @@ fn redecode_wire_event(event: &WireEvent) -> Option<WireEvent> {
             decoded: decode_xds_payload(pkt.class, pkt.packet_type, &pkt.raw),
             raw: pkt.raw.clone(),
         })),
-        WireEvent::Cea608Frame(frame) => {
-            let mut dec = Cea608Decoder::default();
-            let pairs: Vec<(u8, u8)> = frame.raw_pairs.iter().map(|p| (p[0], p[1])).collect();
-            dec.decode_picture(&pairs).map(WireEvent::Cea608Frame)
-        }
         WireEvent::Cea708Packet(pkt) => Some(WireEvent::Cea708Packet(Cea708Packet {
             sequence_number: pkt.sequence_number,
             services: parse_dtvcc_service_blocks(&pkt.raw),
             raw: pkt.raw.clone(),
         })),
-        WireEvent::AfdChanged { raw, .. } if raw.0.len() >= 5 => {
-            let active_format_flag = (raw.0[4] & 0x40) != 0;
-            let active_format = if active_format_flag && raw.0.len() >= 6 {
-                Some(raw.0[5] & 0x0F)
-            } else {
-                None
-            };
-            Some(WireEvent::AfdChanged {
-                active_format_flag,
-                active_format,
+        WireEvent::AfdChanged { raw, .. } => parse_dtg1_afd(&raw.0).map(|afd| {
+            WireEvent::AfdChanged {
+                active_format_flag: afd.active_format_flag,
+                active_format: afd.active_format,
                 raw: raw.clone(),
-            })
-        }
+            }
+        }),
         WireEvent::Ac3HeaderChanged { raw, .. } => {
             parse_ac3_syncframe_header(&raw.0).map(|(header, _)| WireEvent::Ac3HeaderChanged {
                 header,
@@ -764,5 +896,122 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_manifest.pid_filter, None);
         assert_eq!(legacy_manifest.tuner_index, None);
+    }
+
+    #[test]
+    fn stateful_replay_preserves_cc2_continuation_and_null_gaps() {
+        let dir = std::env::temp_dir().join(format!(
+            "aircheck_corpus_cc2_replay_{}",
+            std::process::id()
+        ));
+        let replay_dir = std::env::temp_dir().join(format!(
+            "aircheck_corpus_cc2_replayed_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&replay_dir);
+
+        let mut live = Cea608Decoder::default();
+        let f1 = live.decode_picture(&[(0x1C, 0x20), (b'H', b'I')]).unwrap();
+        let f2 = live.decode_picture(&[(b'Y', b'O')]).unwrap();
+        // Intervening silent null frame resets dedup so repeated 0x1C 0x20 survives
+        assert!(live.decode_picture(&[(0x00, 0x00)]).is_none());
+        let f3 = live.decode_picture(&[(0x1C, 0x20)]).unwrap();
+        assert_eq!(f2.entry_channel, Cea608Channel::Cc2);
+        assert!(f3.null_gap_before);
+
+        let mut manifest = sample_manifest("cc2-replay");
+        let mut sink: Box<dyn CorpusSink> =
+            Box::new(JsonlZstdSink::create(&dir, &manifest).unwrap());
+        for (i, f) in [f1.clone(), f2.clone(), f3.clone()].into_iter().enumerate() {
+            sink.write_record(&CorpusRecord {
+                session_id: "cc2-replay".to_string(),
+                seq: i as u64,
+                observed_at_utc_ms: None,
+                byte_offset: (i as u64) * 188,
+                stream_time: StreamTime {
+                    pcr_90khz: Some(90_000),
+                    pts_90khz: Some(90_000 + (i as u64) * 3003),
+                },
+                stt_utc_ms: None,
+                program: Some(3),
+                pid: Some(0x31),
+                event: CorpusEvent::Wire(WireEvent::Cea608Frame(f)),
+            })
+            .unwrap();
+        }
+        manifest.events_written = 3;
+        sink.finish(&manifest).unwrap();
+
+        let stats = replay_session(&dir, &replay_dir, "0.2.0").unwrap();
+        assert_eq!(stats.redecoded_wire_events, 3);
+        assert_eq!(stats.changed_events, 0);
+
+        let out = read_records(&replay_dir).unwrap();
+        assert_eq!(out[1].event, CorpusEvent::Wire(WireEvent::Cea608Frame(f2)));
+        assert_eq!(out[2].event, CorpusEvent::Wire(WireEvent::Cea608Frame(f3)));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&replay_dir);
+    }
+
+    #[test]
+    fn vchip_silence_tracker_fires_once_rearms_and_handles_wraparound() {
+        let mut tracker = VchipSilenceTracker::new(30);
+        let mut seq = 10u64;
+        let max_33 = (1u64 << 33) - 1;
+
+        // 29s elapsed: no silence yet
+        let s1 = VchipLiveness {
+            program: 3,
+            pid: 0x31,
+            vchip_count: 1,
+            last_vchip_pts: 100_000,
+            latest_video_pts: 100_000 + 29 * 90_000,
+            pcr_90khz: Some(100_000),
+            stt_utc_ms: None,
+        };
+        assert!(tracker.check_snapshots(&[s1], 1000, "s", &mut seq, None).is_empty());
+
+        // 30s elapsed: fires once with exact video PID & PTS
+        let s2 = VchipLiveness {
+            latest_video_pts: 100_000 + 30 * 90_000,
+            ..s1
+        };
+        let recs = tracker.check_snapshots(&[s2], 2000, "s", &mut seq, None);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].pid, Some(0x31));
+        assert_eq!(recs[0].stream_time.pts_90khz, Some(100_000 + 30 * 90_000));
+        assert_eq!(
+            recs[0].event,
+            CorpusEvent::XdsSilence {
+                program: 3,
+                silent_seconds: 30
+            }
+        );
+
+        // 45s elapsed on same vchip_count: does NOT spam duplicates
+        let s3 = VchipLiveness {
+            latest_video_pts: 100_000 + 45 * 90_000,
+            ..s1
+        };
+        assert!(tracker.check_snapshots(&[s3], 3000, "s", &mut seq, None).is_empty());
+
+        // New V-Chip arrives just before 33-bit wraparound; 31s later wraps cleanly past 0
+        let s4 = VchipLiveness {
+            vchip_count: 2,
+            last_vchip_pts: max_33 - 10 * 90_000,
+            latest_video_pts: 21 * 90_000,
+            ..s1
+        };
+        let recs2 = tracker.check_snapshots(&[s4], 4000, "s", &mut seq, None);
+        assert_eq!(recs2.len(), 1);
+        assert_eq!(
+            recs2[0].event,
+            CorpusEvent::XdsSilence {
+                program: 3,
+                silent_seconds: 31
+            }
+        );
     }
 }

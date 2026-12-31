@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use aircheck_corpus::{
     CaptureScope, CorpusEvent, CorpusRecord, CorpusSink, JsonlZstdSink, SCHEMA_VERSION,
-    SessionEndReason, SessionManifest, SourceKind,
+    SessionEndReason, SessionManifest, SourceKind, VchipSilenceTracker,
 };
 use aircheck_wire::{StreamTime, WireDemuxer};
 
@@ -111,6 +111,7 @@ pub fn run_ingest(
     seq += 1;
 
     let mut demuxer = WireDemuxer::new();
+    let mut vchip_tracker = VchipSilenceTracker::default();
     let mut buf = vec![0u8; 256 * 1024];
     let mut wire_events = Vec::new();
     let mut total_read = 0u64;
@@ -138,6 +139,9 @@ pub fn run_ingest(
             sink.write_record(&crecord)?;
             seq += 1;
         }
+        for srec in vchip_tracker.poll(&demuxer, &session_id, &mut seq, None) {
+            sink.write_record(&srec)?;
+        }
     }
 
     if end_reason == SessionEndReason::Eof {
@@ -146,6 +150,9 @@ pub fn run_ingest(
             let crecord = CorpusRecord::from_wire(session_id.clone(), seq, None, rec);
             sink.write_record(&crecord)?;
             seq += 1;
+        }
+        for srec in vchip_tracker.poll(&demuxer, &session_id, &mut seq, None) {
+            sink.write_record(&srec)?;
         }
     }
 

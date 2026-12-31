@@ -21,7 +21,28 @@ pub use captions::{
 };
 pub use psi::{ContentAdvisory, PatEntry, PatTable, PmtStream, PmtTable, Scte35Info};
 pub use psip::{EitEvent, MgtEntry, PsipEit, PsipEtt, PsipMgt, PsipStt, PsipTvct, TvctChannel};
-pub use ts::WireDemuxer;
+pub use ts::{VchipLiveness, WireDemuxer};
+
+/// Signed difference `(later - earlier)` in 90 kHz MPEG-TS clock ticks modulo 2^33 (~26.5 hours).
+///
+/// Positive values mean `later` is up to ~13.25 hours ahead of `earlier`; negative values mean
+/// `later` is up to ~13.25 hours behind `earlier` (for example, an audio PES or B-frame slightly
+/// earlier than a program's first observed PTS, or across a 33-bit clock wraparound).
+pub fn pts_delta_90khz(earlier: u64, later: u64) -> i64 {
+    const MASK: u64 = (1u64 << 33) - 1;
+    const SIGN_BIT: u64 = 1u64 << 32;
+    let diff = later.wrapping_sub(earlier) & MASK;
+    if diff >= SIGN_BIT {
+        (diff as i64) - ((1u64 << 33) as i64)
+    } else {
+        diff as i64
+    }
+}
+
+/// Signed difference `(later - earlier)` in seconds modulo 2^33 ticks (~26.5 hours).
+pub fn pts_delta_secs(earlier: u64, later: u64) -> f64 {
+    pts_delta_90khz(earlier, later) as f64 / 90_000.0
+}
 
 /// Compact raw wire payload serialized as lowercase hex in text formats (JSONL).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -82,6 +103,8 @@ pub enum DiscontinuityKind {
     TransportError,
     SectionCrcError,
     Cea708SequenceGap,
+    Cea708TruncatedPacket,
+    TsSyncLoss,
     GopBufferOverflow,
 }
 
@@ -156,4 +179,18 @@ pub struct WireRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u16>,
     pub event: WireEvent,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pts_delta_handles_signed_and_33bit_wraparound() {
+        assert_eq!(pts_delta_90khz(100_000, 190_000), 90_000);
+        assert_eq!(pts_delta_90khz(100_000, 96_997), -3_003);
+        let max_33 = (1u64 << 33) - 1;
+        assert_eq!(pts_delta_90khz(max_33 - 89_999, 90_000), 180_000);
+        assert_eq!(pts_delta_90khz(90_000, max_33 - 89_999), -180_000);
+    }
 }
