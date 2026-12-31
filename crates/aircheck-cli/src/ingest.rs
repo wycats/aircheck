@@ -128,7 +128,17 @@ pub fn run_ingest(
             Some(limit) => ((limit - total_read) as usize).min(buf.len()),
             None => buf.len(),
         };
-        let n = reader.read(&mut buf[..to_read])?;
+        let n = match reader.read(&mut buf[..to_read]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if shutdown.load(Ordering::SeqCst) {
+                    end_reason = SessionEndReason::SignalShutdown;
+                    break;
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             break;
         }

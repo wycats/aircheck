@@ -435,6 +435,13 @@ pub fn run_capture_session(
                         }
                     }
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if shutdown.load(Ordering::SeqCst) {
+                        end_reason = SessionEndReason::SignalShutdown;
+                        break;
+                    }
+                    continue;
+                }
                 Err(e) => {
                     eprintln!("UDP stream error on tuner{tuner_index}: {e}");
                     end_reason = SessionEndReason::StreamInterrupted;
@@ -468,6 +475,13 @@ pub fn run_capture_session(
                     for srec in vchip_tracker.poll(&demuxer, &session_id, &mut seq, Some(now_ms)) {
                         sink.write_record(&srec).map_err(TunerError::Io)?;
                     }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if shutdown.load(Ordering::SeqCst) {
+                        end_reason = SessionEndReason::SignalShutdown;
+                        break;
+                    }
+                    continue;
                 }
                 Err(e) => {
                     eprintln!("HTTP stream read error: {e}");

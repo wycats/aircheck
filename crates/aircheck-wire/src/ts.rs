@@ -172,7 +172,7 @@ pub struct WireDemuxer {
     last_tvct_raw: HashMap<u8, Vec<u8>>,
     last_mgt_raw: HashMap<u8, Vec<u8>>,
     last_eit_raw: HashMap<(u16, u16, u8), Vec<u8>>,
-    last_ett_raw: HashMap<u32, Vec<u8>>,
+    last_ett_raw: HashMap<(u16, u32), Vec<u8>>,
     last_stt_emitted_utc_ms: Option<i64>,
     stt_anchor_interval_ms: i64,
 
@@ -655,12 +655,11 @@ impl WireDemuxer {
             }
         } else if self.ett_pids.contains(&pid) && table_id == 0xCC {
             if let Some(ett) = parse_ett(&section) {
-                if self.last_ett_raw.get(&ett.etm_id).map(|v| v.as_slice())
-                    == Some(section.as_slice())
-                {
+                let key = (pid, ett.etm_id);
+                if self.last_ett_raw.get(&key).map(|v| v.as_slice()) == Some(section.as_slice()) {
                     return;
                 }
-                self.last_ett_raw.insert(ett.etm_id, section.clone());
+                self.last_ett_raw.insert(key, section.clone());
                 out.push(self.make_record(
                     None,
                     Some(pid),
@@ -1157,6 +1156,43 @@ mod tests {
             .filter(|r| matches!(r.event, WireEvent::PsipEitChanged { .. }))
             .count();
         assert_eq!(eit_count, 2);
+    }
+
+    #[test]
+    fn psip_ett_deduplicates_per_pid() {
+        let mut demux = WireDemuxer::new();
+        let mut out = Vec::new();
+
+        // MGT registering ETT-0 (0x0200 -> PID 0x1E00) and ETT-1 (0x0201 -> PID 0x1E01)
+        let mgt = vec![
+            0xC7, 0xF0, 0x24, 0x00, 0x00, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0xFE,
+            0x00, 0xE1, 0x00, 0x00, 0x00, 0x10, 0xF0, 0x00, 0x02, 0x01, 0xFE, 0x01, 0xE1, 0x00,
+            0x00, 0x00, 0x10, 0xF0, 0x00, 0xF0, 0x00,
+        ];
+        // Same etm_id (0x00010016) carried on ETT-0 (ext=0x0000) and ETT-1 (ext=0x0001)
+        let ett0 = vec![
+            0xCC, 0xF0, 0x18, 0x00, 0x00, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x16, 0x01,
+            b'e', b'n', b'g', 0x01, 0x00, 0x00, 0x02, b'H', b'i',
+        ];
+        let ett1 = vec![
+            0xCC, 0xF0, 0x18, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x16, 0x01,
+            b'e', b'n', b'g', 0x01, 0x00, 0x00, 0x02, b'H', b'i',
+        ];
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&section_packet(PID_PSIP_BASE, 0, mgt));
+        // Alternating PIDs across 2 carousel cycles must emit once per PID (2 total), never ping-pong
+        bytes.extend_from_slice(&section_packet(0x1E00, 0, ett0.clone()));
+        bytes.extend_from_slice(&section_packet(0x1E01, 0, ett1.clone()));
+        bytes.extend_from_slice(&section_packet(0x1E00, 1, ett0));
+        bytes.extend_from_slice(&section_packet(0x1E01, 1, ett1));
+
+        demux.push_bytes(&bytes, &mut out);
+        let ett_count = out
+            .iter()
+            .filter(|r| matches!(r.event, WireEvent::PsipEttChanged { .. }))
+            .count();
+        assert_eq!(ett_count, 2);
     }
 
     #[test]
