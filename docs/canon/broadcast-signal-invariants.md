@@ -12,7 +12,7 @@ Unlike static protocol manuals, real broadcast plants mix mandatory standards, i
 |---|---|---|---|
 | **Tier 1** | **Standard / Physical / Regulatory** | Forced by wire encoding math, ATSC/CEA specification, or FCC rule (`47 CFR`). | Safe as a hard baseline assumption across North American ATSC 1.0. |
 | **Tier 2** | **Industry Convention (Multi-Network)** | Verified across `>= 2` independent broadcasters/networks with clean RF, verified parser (zero buffer overflows), and audited precision + recall. | Safe as a general heuristic *only* within its documented boundary conditions and failure modes. |
-| **Tier 3** | **Station-Specific / Single-Tower Empirical** | Verified thoroughly on 1 RF multiplex (or short/unclean snapshots across towers) without clean longitudinal multi-network replication. | Use only behind per-station profiles, auto-discovery, or provisional testing; **never** assume network-wide generality. |
+| **Tier 3** | **Station-Specific / Single-Tower Empirical** | Verified thoroughly on 1 RF multiplex (or short/unclean/small-sample snapshots across towers) without clean longitudinal multi-network replication. | Use only behind per-station profiles, auto-discovery, or provisional testing; **never** assume network-wide generality. |
 | **Falsified** | **Disproven Hypothesis (Archived)** | Contradicted by empirical corpus data or parser/clock audit. | Kept permanently so future design work does not re-introduce the same misconception. |
 
 ---
@@ -24,61 +24,70 @@ Unlike static protocol manuals, real broadcast plants mix mandatory standards, i
 - **Scope:** All North American EIA-608 Field 1 (`CC1`, `cc_type == 0`) captions.
 - **Physical wire mechanism:** EIA-608 Field 1 carries at most **2 ASCII bytes per `29.97 Hz` frame** (`~60 chars/sec`). `Pop-On` (`0x14 0x20` RCL → off-screen load → `0x14 0x2F` EOC) physically requires **`N/2 + control_pairs` frames** of silent pre-roll before `EOC` can display a cue (e.g., `~10` frames for a short 4-char cue, up to `~40–47` frames / `~1.3–1.6s` for a full 64-char two-line caption).
 - **Industry QC codification:** Commercial QC hubs (Extreme Reach, Comcast AdDelivery, Yangaroo, CaptionMaker/MacCaption workflows) turn this physical floor into a standard rule of thumb: forbid `Pop-On` before `>= 1.0s` (`~20–30` frames) and prefer **`Paint-On` (`0x14 0x29`, RDC)** at frame `>= 5` for Cue #1 when dialogue starts immediately at `00:00:00;00`, switching to `Pop-On` (`0x14 0x20`) once `>= 1.0s` has elapsed.
-- **Why this matters:** The underlying cause is **zero pre-roll**, not "commercial-ness." Any non-commercial segment whose speech begins `< 1.0s` after a splice (such as tight scripted drama Act returns) hits the exact same constraint (see `INV-301`).
+- **Why this matters:** The underlying cause is **zero pre-roll**, not "commercial-ness." Any non-commercial segment whose speech begins `< 1.0s` after a splice (such as tight scripted drama Act returns, show-return bumpers, or rapid mid-scene dialogue) hits the exact same constraint (see `INV-202`).
 
 ### INV-102: FCC V-Chip Mandate vs. Exemption Split (`PMT 0x87` vs. `XDS 0x01:0x05`)
 
 - **Scope:** North American ATSC 1.0 broadcasts subject to FCC V-Chip rules (`47 CFR § 15.120` / TV Parental Guidelines).
 - **Mechanism:** Syndicated entertainment and scripted network programming carry upstream `XDS Class 0x01 Type 0x05` content-advisory packets in EIA-608 Field 2 (`cc_type == 1`), whereas **live sports, local news, and commercials are legally exempt**. Local station playout automation generates `PMT` descriptor `0x87` from the planned schedule grid, so `PMT 0x87` can flip on wall-clock schedule during live sports overruns or lag an early show start, whereas upstream `XDS 0x01:0x05` rides in the actual video program feed.
-- **Boundary condition:** Carrying `XDS` at all is broadcaster-dependent (`INV-201`): some national multiplexes omit `XDS` entirely even while populating `PMT 0x87`.
+- **Boundary condition:** Carrying `XDS` at all is broadcaster-dependent (`INV-201`): some national multiplexes (e.g., tested ION mux) emit `0` finalized `XDS` packets even during `PMT 0x87 = TV-14` scripted drama.
 
 ### INV-103: FCC Commercial Captioning Exemption (`47 CFR § 79.1`) Creates a Structural Blind Spot on Local Avails
 
 - **Scope:** All North American commercial breaks.
 - **Mechanism:** Under `47 CFR § 79.1`, advertisements of 5 minutes or less are **legally exempt** from closed captioning. National brands caption commercials voluntarily through centralized ad-delivery hubs; local affiliate commercial avails and station promos are overwhelmingly **uncaptioned (`0` caption bytes)**.
-- **Consequence:** No purely caption-based signal (whether `PaintOn`, `RollUp → PopOn`, or caption text) can achieve high recall on uncaptioned local commercial reels. Complete break detection on local avails requires combining captions with non-caption wire signals (`XDS 0x01:0x05 → None`, station-specific splice-flushes like `INV-305`, or audio/video fallbacks).
+- **Consequence:** No purely caption-based signal (whether `PaintOn`, `RollUp → PopOn`, or caption text) can achieve high recall on uncaptioned local commercial reels. Complete break detection on local avails requires combining captions with non-caption wire signals (`XDS 0x01:0x05 → None`, station-specific splice-flushes like `INV-305`, station-specific `DTG1` AFD gaps like `INV-308`, or audio/video fallbacks).
 
 ### INV-104: Three Distinct Clocks Exist on the Wire (`NTP`, `PSIP STT`, `PTS`)
 
 - **Scope:** All ATSC 1.0 captures.
 - **Mechanism:**
-  1. `observed_at_utc_ms` (host NTP clock) is recorded at GOP flush boundaries (`~0.5–1.5s` quantization), assigning identical wall-clock timestamps to every picture inside a flushed GOP.
+  1. `observed_at_utc_ms` (host NTP clock) is subject to network/OS jitter and picture-reorder buffering (`~0.5–1.5s` in GOP-buffered archives; `~33–100 ms` under anchor-interval reordering).
   2. `PSIP STT` (`PID 0x1FFB`, `table_id 0xCD`) reflects the broadcaster's PSIP generator clock and can lag NTP UTC by tens of seconds on misconfigured affiliates (`+0.4s` to `+26.5s` observed across 5 local multiplexes on 2026-12-29).
-  3. MPEG-2 `pts_90khz` provides exact `11.1 µs` relative media timing across video, audio, and `GA94` captions within one program stream.
+  3. MPEG-2 `pts_90khz` provides exact `11.1 µs` relative media timing across video, audio, and `GA94` captions within one program stream (requires signed 33-bit modulo arithmetic).
 - **Rule:** Never infer sub-second causal ordering between video-bound events from `observed_at_utc_ms`, and never equate `PSIP STT` with wall-clock UTC without measuring per-tower skew.
 
 ---
 
 ## 2. Tier 2 — Industry Playout & Delivery Invariants (Multi-Network Replicated)
 
-### INV-201: Broadcast Signal Matrices Are Broadcaster-Specific (No Single Universal Signal)
+### INV-201: Broadcast Signal Matrices Are Broadcaster-Specific (and PSIP Guide PIDs Must Be Discovered via `MGT`)
 
-- **Verified evidence (5-tower local RF multiplex survey, 30 virtual channels, clean 20s captures on 2026-12-29; see [PER 0002](../per/0002-empirical-wire-findings.md)):**
-  - **FOX affiliate + partner (VHF-Hi, 6 subchannels):** `PMT 0x87` present (absent on unrated news/show), `ETT` present, `XDS 0x01:0x05` present, `STT` skew `+0.6s`.
-  - **ION national mux (UHF, 8 subchannels):** `PMT 0x87` present, `ETT` present, **`XDS` absent on all 8**, `STT` skew `+0.4s`, long `>64`-picture GOPs (`1.502s` recurring overflow cadence, consistent with ~90-picture `59.94p`/field-coded GOPs).
-  - **ABC affiliate + partner (UHF, 4 subchannels):** `PMT 0x87` present, `ETT` present, `XDS 0x01:0x05` present, **`STT` skew `+26.5s` slow**.
-  - **CBS affiliate + partner (UHF, 6 subchannels):** **`PMT 0x87` absent on all 6**, **`ETT` absent (`0`)**, sparse `XDS 0x01:0x05`, `STT` skew `+1.8s`, active `DTG1` AFD toggling (`8 ↔ 0`) on an SD subchannel, continuous-`PaintOn` classic TV on an SD classic-TV subchannel.
-  - **NBC affiliate + partner (UHF, 6 subchannels):** `PMT 0x87` present, `ETT` present, `XDS 0x01:0x05` + live **`XDS 0x01:0x03 ProgramName`**, `STT` skew `+3.1s`, long `>64`-picture GOPs.
-- **Consequence:** Any classifier or DVR adapter built on `aircheck` must represent station capabilities explicitly rather than hardcoding one network's signal matrix.
+- **Verified evidence (5-tower local RF multiplex survey, 30 virtual channels, 2026-12-29/30; see [PER 0002](../per/0002-empirical-wire-findings.md) & [PER 0003](../per/0003-five-tower-multi-network-audit.md)):**
+  - **All 5 / 5 tested multiplexes** transmit real `PSIP ETT` extended episode descriptions—**but guide PID numbering and carousel cadence are station-specific** (e.g., `0x1D00–0x1E80` on ABC/NBC/FOX/ION vs. `0x1388–0x138F` `EIT` and `0x13EC–0x13F3` `ETT` with slow/bursty `>11–18s` `ETT` intervals on CBS; see `FALSIFIED-007`).
+  - **FOX affiliate + partner (VHF-Hi, 6 subchannels):** `PMT 0x87` present (absent on unrated news/show), `ETT` present, `XDS 0x01:0x05` present (absent on local news), primary HD `DTG1` AFD `0` picture-level pre-Wave-2 (Sequence/GOP-level unverified pending Wave 2 re-capture), `STT` skew `+0.6s`.
+  - **ION national mux (UHF, 8 subchannels):** `PMT 0x87` present (`TV-14` during drama), `ETT` present, **`0` finalized `XDS` packets** across all 8 subchannels in 20s unfiltered survey and across 1h primary HD rated drama, `STT` skew `+0.4s`, long `>64`-picture GOPs.
+  - **ABC affiliate + partner (UHF, 4 subchannels):** `PMT 0x87` present, `ETT` present, `XDS 0x01:0x05` present, **`STT` skew `+26.5s` slow**, `DTG1` AFD locked at `10` on primary HD feed.
+  - **CBS affiliate + partner (UHF, 6 subchannels):** **`PMT 0x87` absent on all 6**, `EIT`/`ETT` present on `MGT`-declared `0x1388–0x13F3` (slow/bursty `ETT` carousel), sparse `XDS` (`0x01:0x05 = None` + `0x05:0x01` network name on evening news; `TV-14` on SD subchannel; `0` valid `0x01:0x05` in 53m afternoon news and noisy 1h daytime drama primary HD), `STT` skew `+1.8s`, `DTG1` AFD locked at `8` on primary HD (toggles `8 ↔ 0` on an SD subchannel), continuous-`PaintOn` classic TV on an SD subchannel.
+  - **NBC affiliate + partner (UHF, 6 subchannels):** `PMT 0x87` present, `ETT` present (with cross-boundary `etm_id` sharing across adjacent `ETT-k` PIDs), `XDS 0x01:0x05` + live **`XDS 0x01:0x03 ProgramName`**, `STT` skew `+3.1s`, active `DTG1` AFD (`8 ↔ 0`) on primary HD feed (`INV-308`), long `>64`-picture GOPs.
+- **Consequence:** Any collector or classifier built on `aircheck` must discover guide PIDs dynamically from `MGT`, allow `>= 30s` before treating `ETT` as absent, and represent per-station signal capabilities explicitly.
+
+### INV-202: Single-Cue `PaintOn → PopOn` Hybrid Pulse Marks Zero-Preroll Segment Starts Across Networks (High Commercial Density, Not Commercial-Exclusive)
+
+- **Signal definition:** An EIA-608 Field 1 `CC1` (`0x14 0x29`) `PaintOn` command followed rapidly (clean ceiling `0.17s–2.17s`, nominal guard `<= 5.5s` on exact MPEG-2 `pts_90khz`) by `PopOn` (`0x14 0x20`), transitioning into sustained `PopOn` captioning. **Bare `PaintOn` (without rapid reversion to `PopOn`) is excluded**—classic-TV diginets run continuous `PaintOn` (`FALSIFIED-002`), and scripted dramas emit Act-end `PaintOn` cues that stay un-reverted for `6.6–142.7s` across a break.
+- **Mechanism:** Direct consequence of `INV-101` combined with North American commercial QC delivery rules (Extreme Reach, Comcast AdDelivery, Yangaroo, CaptionMaker/MacCaption), which mandate Cue #1 `Paint-On` when dialogue begins inside the first second of a 15s/30s/60s spot.
+- **Verified multi-network evidence (primary clean Tier-2 foundation on ABC + ION, corroborated by FOX/CBS/NBC; all `0` `gop_buffer_overflow`, exact `pts_90khz` deltas; [PER 0003](../per/0003-five-tower-multi-network-audit.md)):**
+  - **ABC affiliate (clean `0.1159% TE`, 1h + 19h prior corpus):** `15 / 15` (`100%`) reverted `<= 5.5s`, all commercials (`14.6–60.0s` multiples); clean `14 / 14` reverted in **`0.17s–2.00s`** (med `1.00s`), while `1` RF-hit outlier at `4.07s` coincided with `153` video-PID `TE` packets at `+0.93s`. Consistent with `158 / 162` (`97.5%`) in the 19h corpus.
+  - **ION national mux (clean `0.1392% TE`, 1h scripted drama, full `27/27` audit):** `22 / 27` reverted `<= 5.5s` (`0.30s–1.94s`, med `0.83s`) — **`17 / 22` (`77.3%`)** national commercials, **`4 / 22` (`18.2%`)** drama Act returns/cold opens, and **`1 / 22` (`4.5%`)** rapid mid-scene dialogue. All **`5 / 5` non-reverting hits** (`6.61s–142.71s`) had **`0 TE` / `0 CG`** and were **drama Act-end final cues immediately before commercial cuts**.
+  - **Corroborating networks:** **FOX** (spotless `0.0000% TE`, small sample `n = 2`, same campaign: `1.33s`, `2.17s`, both opening news ad pods); **CBS** (clean `0.0375% TE`, small sample `n = 1`: `0.73s`, same ISP spot seen on NBC; plus noisy `1.34% TE` daytime drama `28 / 30 <= 5.5s`); **NBC** (`0.38–0.39% TE`, 2h: **`5` commercial spots** `0.73s–1.70s`, med `1.10s`, plus **`1` non-commercial show-return bumper** emitting two `PaintOn`s `0.20s` apart at `0.67s`/`0.87s`).
+- **Mandatory boundary conditions & failure modes:**
+  1. **Drama Act-Return & Show-Return Bumper False-Positive Trap (Observed on ABC, CBS, ION, and NBC):** Scripted dramas returning from break (`0.80–1.94s`) and network show-return bumpers (`"WE NOW RETURN TO..."` on NBC, `0.67s`/`0.87s`) emit the **identical `PaintOn → PopOn` pulse**, including on exact `30s ± 1.5s` commercial spacing (`+29.2s` and `+30.3s` after the final ad on ION). **Never use `last_PaintOn + 30s` to close a break** without show-level disambiguation; note also that text casing is **not 100% deterministic** (`1 / 17` ION commercials was ALL-CAPS inside a Mixed-Case pod).
+  2. **Uncaptioned Local Avail Blind Spot:** ~`0%` recall on uncaptioned local affiliate reels (`INV-103`).
+  3. **`PopOn`-Only & `RollUp` Commercials:** Commercials whose speech starts `>= 1.0s` after splice validly use `PopOn` from Cue #1 (`INV-304`), and some national ads use `RollUp(2)` (observed on both ABC and NBC).
+  4. **Drama Mid-Scene & Act-End `PaintOn`:** Rapid mid-scene dialogue can trigger an isolated `PaintOn → PopOn` (`1 / 22` on ION), while clean Act-end `PaintOn` cues without reversion (`> 6s`) mark break *entry* rather than spot start (`5 / 27` on ION).
+  5. **Paid Programming / Infomercial Intros & RF Dropouts:** Overnight infomercials can emit isolated `PaintOn → PopOn` pulses or multi-cue `PaintOn` chains, and RF `TE` bursts right after `PaintOn` can delay observed reversion beyond `2.17s` by dropping the first `PopOn` command.
+
+### INV-203: Primary HD Feeds Commonly Use 32-Column Real-Time `608→708` Up-Conversion and Constant `AC-3`
+
+- **Verified multi-network evidence (all 5 tested broadcasters, 10 reconciled sessions totaling `109,676,140` packets; [PER 0003](../per/0003-five-tower-multi-network-audit.md)):**
+  - **`CEA-708 DefineWindow col_count == 32`:** **`14,418 / 14,418` (`100.0%`)** across ABC (`2,351`), CBS (`2,772`), NBC (`4,412`), FOX (`1,625`), and ION (`3,258`), and `100%` across all 30 subchannels in `PER 0002`. Frame-by-frame `PTS` checks confirm `CEA-708` mirrors `EIA-608`'s 2-char/frame cadence rather than carrying an independent 42-column native caption track (`FALSIFIED-006`), with plant-specific `±1`-frame pipeline offsets (`+16.7ms` 720p ABC/FOX, `+33.4ms` 1080i CBS, `0.0ms` ION, `-33.4ms` 708-ahead on 1080i NBC).
+  - **`CEA-708 Reset (0x8F)`:** **`0`** across all 5 tested networks (`0` transitions).
+  - **`AC-3` structural audio headers (`acmod`, bitrate, `dialnorm`):** **`0`** transitions after initial stream lock across all 5 primary HD feeds (4 major affiliates locked at `5.1` 384 kbps `dialnorm=-24` primary + `2.0` 192 kbps `-24` SAP; ION locked at `2.0` 192 kbps `-24` on both).
+- **Boundary condition:** Cannot be assumed universal across every North American market (some stations and live sports broadcasts carry native 42-column `CEA-708` or toggle `AC-3` `5.1 ↔ 2.0`), so downstream parsers must still inspect `col_count` and `AC-3` headers dynamically rather than discarding them.
 
 ---
 
 ## 3. Tier 3 — Station-Specific & Single-Tower Empirical Findings
-
-> **Gate:** Every invariant in this section is verified thoroughly on **one RF multiplex** (19h continuous capture + archived recordings on the tested ABC affiliate, 2026-12-28 through 2026-12-30). Where a preliminary sighting exists on a second multiplex under uncleaned parser/RF conditions, it is labeled **Tier-2 Candidate** and remains in Tier 3 until clean multi-tower replication clears the Active Falsification Queue in Section 5.
-
-### INV-301 *(Tier-2 Candidate)*: Single-Cue `PaintOn → PopOn` Hybrid Pulse Marks Zero-Preroll Segment Starts (High Commercial Density, Not Commercial-Exclusive)
-
-- **Signal definition:** An EIA-608 Field 1 `CC1` (`0x14 0x29`) `PaintOn` command followed rapidly by `PopOn` (`0x14 0x20`), transitioning into sustained `PopOn` captioning (target `PTS` window `~0.4s–5.2s`, pending exact `PTS` re-measurement across the full 19h corpus). **Bare `PaintOn` (without rapid reversion to `PopOn`) is excluded**—classic-TV diginets and some paid programs run continuous `PaintOn` for entire shows (`FALSIFIED-002`).
-- **Mechanism:** Direct consequence of `INV-101` combined with North American commercial QC delivery rules (Extreme Reach, Comcast AdDelivery, Yangaroo, CaptionMaker/MacCaption), which mandate Cue #1 `Paint-On` when dialogue starts inside the first second of a 15s/30s/60s spot.
-- **Verified evidence:**
-  - **Tested ABC affiliate (UHF, 19h continuous capture, 2026-12-29/30):** `162` total `0x14 0x29` CC1 `PaintOn` hits (verified zero `0x1C 0x29`); **`158 / 162` (`97.5%`)** reverted to `PopOn` within `<= 5.2s` (typically `0.5–3.9s`; measured on GOP-flushed `observed_at_utc_ms`, pending exact `PTS` re-measurement); **`91 / 102` (`89.2%`)** consecutive inter-hit deltas `<= 125s` fell within `±1.5s` of exact 15s commercial multiples (`15/30/45/60s`).
-  - **Preliminary second-network sighting (tested ION national multiplex, 5.5m live peek on 2026-12-30 — pre-GOP-fix with `245+ gop_buffer_overflow` and `3,056 transport_error`s, so NOT yet valid for Tier 2 promotion):** **5 / 5 captioned commercials observed in one 5-minute break** (`SoFi`, `Colonial Penn`, `Force Factor`, `Prilosec OTC`, `Tide evo`; with 15–28s uncaptioned gaps between them) fired `PaintOn → PopOn` (`0.44–1.31s` reversion) with clean `prev=[]` preamble.
-- **Mandatory boundary conditions & failure modes:**
-  1. **Drama Act-Return False-Positive Trap (Observed on Both ABC and ION):** Scripted dramas returning from break with `< 1.0s` pre-roll before dialogue emit the **identical `PaintOn → PopOn` pulse**. Observed on the tested **ABC** affiliate (*High Potential*, 4 isolated hits across 2h, including Act 2 and Act 4 returns) AND on the preliminary **ION** peek (*Law & Order: SVU* returning from break with a `2.44s` `PaintOn → PopOn` pulse at **`+29.2s`** after the final commercial—squarely inside a `30s ± 1.5s` commercial cadence!). **Do not use `last_PaintOn + 30s` to mark break end**; it will clip the opening ~30s of drama acts unless disambiguated by show-level signals (casing shift such as Mixed-Case ads vs. ALL-CAPS drama, caption geometry, `XDS`, or sustained post-pulse `PopOn` duration).
-  2. **Uncaptioned Local Avail Blind Spot:** ~`0%` recall on uncaptioned local affiliate commercial reels (`INV-103`)—observed across 100% of 4 PM and 11 PM local newscast breaks (9/9 breaks, `0 PaintOn`), syndicated quiz-show local breaks, and daytime talk-show local reels on the tested ABC affiliate.
-  3. **`PopOn`-Only National Commercials:** National spots whose speech begins `>= 1.0s` into the spot validly use `PopOn` from Cue #1. Observed in live national morning news (`GMA` on tested ABC affiliate): a full 52s national *Zepbound* commercial emitted `24` `PopOn` cues and `0 PaintOn`, and 4 additional `GMA` pods opened with `27–44s` of `PopOn`-only national spots before the first `PaintOn`.
-  4. **Paid Programming / Infomercial Intros:** Long-form overnight infomercials can open with isolated `PaintOn → PopOn` pulses (`2` observed overnight on tested ABC affiliate) or multi-cue `PaintOn` chains (`3` consecutive cues during a religious broadcast).
 
 ### INV-302: Sub-Second `XDS 0x01:0x05` Precision on Syndicated Program Breaks (Tested ABC Affiliate)
 
@@ -94,29 +103,45 @@ Unlike static protocol manuals, real broadcast plants mix mandatory standards, i
   1. **National network / syndication barter pod:** Upstream `XDS 0x01:0x05` **stays rated** (`TV-14` or `TV-G`), while captioned national commercials emit dense **`PaintOn → PopOn` clusters** (`68` of `72` `XDS != None` `PaintOn` hits over 19h were national/barter commercials; the other `4` were drama cold opens/Act returns).
   2. **Local affiliate avail (`60–90s`, typically immediately following):** Upstream `XDS` drops to **`None`**, while local ads/promos are mostly uncaptioned (`0` `PaintOn`).
 - **Evidence:** Excluding 2 full local newscasts from the 19h `XDS == None` spans leaves **31 actual `XDS == None` commercial breaks**; expanding the lookback window to `180s` linked **5 / 5 primetime and 4 / 5 late-night (`9 / 10` total) `TV-14` local avails** directly to a preceding national `PaintOn` pod.
-- **Open falsification test:** Whether CBS, NBC, and FOX also preserve `XDS` across national pods or drop `XDS → None` at national pod entry.
+- **Open falsification test:** Whether CBS, NBC, and FOX also preserve `XDS` across national pods during rated primetime/syndicated programming or drop `XDS → None` at national pod entry.
 
-### INV-304: Live `RollUp → PopOn` Transition Outperforms `PaintOn` on Live News & Morning TV (Tested ABC Affiliate)
+### INV-304 *(Tier-2 Candidate)*: Live `RollUp → (PopOn | PaintOn)` Outperforms `PaintOn` Alone on Captioned News Breaks
 
-- **Observation:** During live `RollUp(2)` national programming (`GMA`, `07:05–08:05`), the caption mode transition **`RollUp → PopOn`** detected **10 / 10** captioned commercial blocks from second `0`, including a 52s `PopOn`-only national *Zepbound* ad (`0 PaintOn`) and 4 pods whose opening `27–44s` were `PopOn`-only national spots. It also caught `PopOn`-only local PSAs during 4 PM local news (`0 PaintOn`).
-- **Boundary condition:** Still blind to 100%-uncaptioned local ad reels (`INV-103`).
+- **Signal definition:** Transitioning out of live `EIA-608 RollUp(2/3/4)` captioning into either `PopOn` (`0x14 0x20`) or `PaintOn` (`0x14 0x29`).
+- **Evidence (`PER 0003` 4-network break audit + ABC morning news; held at Tier-2 Candidate pending `>= 5` caught breaks each on CBS and FOX):**
+  - Across **4 live-news affiliates** (`31` total breaks audited in `PER 0003`: **ABC** `5/5` mid-hour — plus `10/10` morning in prior capture — **NBC** `7/15` across 2h, **FOX** `2/5` spotless, **CBS** `1/6` clean): caught **`15 / 31` (`48.4%`)** of all breaks overall (**`10 / 26` = `38.5%`** on local news; the other `16` were 100%-uncaptioned local breaks).
+  - On the `15` caught breaks (emitting `20` sub-blocks because `RollUp(2)` ads split `3` ABC pods into `8` sub-blocks), `RollUp → (PopOn | PaintOn)` fired at `t = 0.0s` of the **first `PopOn`/`PaintOn`-captioned spot**, whereas `PaintOn` alone missed `4` breaks completely (`PopOn`-only) and lagged `13.8s–15.3s` late on `3` more.
+- **Mandatory boundary conditions:**
+  1. **Uncaptioned local avail blind spot & entry lag (`INV-103`):** Missed `16 / 31` (`51.6%`) uncaptioned local breaks entirely, and lagged **`21.3s–120.5s` after true break entry on `7 / 15` caught breaks** where an uncaptioned local avail opened the break before the first captioned spot.
+  2. **Program-genre transition false positive:** Observed on `NBC` daytime (`t=2853.7s`), where live `RollUp(3)` news ended and transitioned directly into a `PopOn`-captioned rated `TV-G` syndicated program. Sustained `PopOn` past `~3–5` minutes (or `XDS`/title change) indicates a genre shift, not a commercial break.
+  3. **`RollUp`-captioned commercials mid-pod:** Observed `>= 7` times during ABC evening news (`5` mid-pod splits + `2` pod-edge spots) and `1` time on NBC evening news (`t=3073.5s`). Brief `8–25s` returns to `RollUp` inside an active break cannot immediately close the break without sustained-duration or anchor confirmation.
 
-### INV-305: Master-Control Multi-Service `CEA-708 CLW(0xFF)` Local Splice-Flush (Tested ABC Affiliate — Proven Station-Specific)
+### INV-305: Master-Control Multi-Service `CEA-708 CLW(0xFF)` Local Splice-Flush (Tested ABC Affiliate — Confirmed Station-Specific Across 5 Towers)
 
 - **Signal definition:** Synchronized `CEA-708 ClearWindows(0xFF)` broadcast across **all six services `s1..s6`** paired with `EIA-608` CC1+CC2 clears (`14 2C / 1C 2C / 14 2E / 1C 2E`).
-- **Evidence (19h tested ABC affiliate corpus):** Fired **730 deduped times**:
-  - **`31 / 31` (`100.0%`) recall** on **every** `XDS == None` commercial break—including 100%-uncaptioned local reels (`4 PM News`, `11 PM News`, syndicated quiz-show breaks, and daytime talk-show breaks), ticking off individual 15s / 30s / 60s local spot splices to the second.
-  - **Across 3 primetime/late-news sessions (`20:14–23:14`, `42` total bursts):** `0` hits inside `XDS == TV-14` drama acts (`> 5s` from `XDS` edges), `1` hit at the exact hour-boundary episode cut, and all other `TV-14`-adjacent bursts strictly on local avail splices (with 1 mid-news burst after `23:00` in the tail of the `22:14` session).
-  - Fired `0` times during national ABC network pods (confirming it originates in the local affiliate's video-bus splice / caption inserter).
-- **Explicit non-universality proof:** **`0` occurrences** on the live tested ION national multiplex (`0` multi-service `CLW(0xFF)`, `0` `0x1C` CC2 frames). Candidate for per-station auto-discovery across CBS/NBC/FOX, never a universal rule.
+- **Evidence (19h tested ABC affiliate corpus + clean evening verification):**
+  - **`31 / 31` (`100.0%`) recall** on **every** `XDS == None` commercial break—including 100%-uncaptioned local reels (`4 PM News`, `11 PM News`, syndicated quiz-show breaks, and daytime talk-show breaks), ticking off individual 15s / 30s / 60s local spot splices (`s1_deltas = 15.0s, 15.0s, 59.9s`).
+  - **Across 3 primetime/late-news sessions (`42` bursts):** `0` hits inside `XDS == TV-14` drama acts (`> 5s` from `XDS` edges), `1` hit at the exact hour-boundary episode cut, and all other `TV-14`-adjacent bursts strictly on local avail splices.
+  - Fired `0` times during national ABC network pods (confirming local master-control origin).
+- **Explicit 5-tower non-universality proof ([PER 0003](../per/0003-five-tower-multi-network-audit.md)):**
+  - **CBS:** `s2` only (`72–163`/hr) on a strict `15.9s / 31.9s` periodic idle keepalive (with `s3..s6` `DLW`) — **not** a splice flush.
+  - **FOX:** `s1` only (`23`/hr) on a `16.0s / 31.9s` idle-break clear (with `s2..s6` `DLW`).
+  - **NBC:** `0` `CLW(0xFF)` (emits `DLW(0xFF)` on `s1`/`s3` instead).
+  - **ION:** `0` `CLW(0xFF)`, `0` `DLW(0xFF)`.
+  - Candidate strictly for per-station capability auto-discovery, never a universal rule.
 
 ### INV-306: Back-to-Back Same-Rating Syndicated Show Separation (Tested ABC Affiliate)
 
 - **Observation:** When two `TV-G` `PopOn` syndicated shows air back-to-back, three non-visual cues separate them cleanly: (1) closing caption credit (`"Captioned by ..."`), (2) a `~4.3s` `XDS` drop (`TV-G → None → TV-G`) across the syndication handoff bumper, and (3) an instantaneous caption-geometry jump from lower rows (`13–15`, `708 v=65..73`) to top rows (`1–2`, `708 v=0`) within `0.2s`.
 
-### INV-307: Constant AC-3 & `DTG1` AFD on Tested ABC Primary Feed
+### INV-308: `DTG1` AFD Drop (`8 → 0 → 8`) Marks Local Playout-Server Inserts on Tested NBC Affiliate (High Precision, Partial Recall)
 
-- **Observation:** Across 19 continuous hours of live sports, syndicated shows, local news, primetime drama, and commercials on the tested ABC affiliate 720p59.94 feed, `AC-3` stayed locked (`5.1` 384 kbps `dialnorm=-24` primary; `2.0` 192 kbps `-24` secondary) and `DTG1` AFD stayed locked at `10` (`0` transitions). Already known not to generalize to every subchannel (an SD subchannel on the tested CBS multiplex toggled `AFD 8 ↔ 0` within 20s).
+- **Signal definition:** `DTG1` Active Format Description dropping from `code = 8` (full frame) to `code = 0` (undefined) for exact `14.4s–60.2s` spot intervals before returning to `code = 8`.
+- **Mechanism:** Local playout-server commercial/promo inserts on this affiliate omit AFD (`code = 0`) regardless of whether the spot is captioned or uncaptioned, whereas the studio/network feed asserts `code = 8`.
+- **Evidence (2 independent 1h captures on tested NBC affiliate primary HD feed; [PER 0003](../per/0003-five-tower-multi-network-audit.md)):**
+  - **Precision (`12 / 12` in-break, `0` mid-show FPs):** Daytime `7` intervals (`60.2s`, `60.2s`, `30.2s`, `14.4s`, `58.7s`, `31.8s`, `58.0s` — `6/7` uncaptioned and **`1/7` captioned** at `t=1624.9s`, `255` EIA-608 frames); Evening `5` intervals (`14.9s`, `15.0s`, `15.1s`, `30.2s`, `15.1s` — all `5/5` uncaptioned).
+  - **Break-level recall (`9 / 16` = `56.3%`, partial-pod coverage):** Daytime `7 / 10` (`70.0%`), Evening `2 / 6` (`33.3%`), and **`0 / 1`** during a `188.5s` uncaptioned break inside rated `TV-G` programming where AFD stayed locked at `8`. Several hit breaks had partial coverage (e.g., `14.4s` of a `127.5s` break).
+- **Explicit non-universality & remaining gates:** Locked constant on tested ABC (`10`), CBS primary (`8`), and ION primary (`8`); **unverified on FOX primary HD** (pre-Wave-2 captures dropped Sequence/GOP `DTG1`). Supplements caption signals on this affiliate rather than replacing them.
 
 ---
 
@@ -127,21 +152,22 @@ Keeping disproven claims here prevents future work from re-introducing traps tha
 | ID | Date Falsified | Disproven Claim | Counterexample & Root Cause |
 |---|---|---|---|
 | **FALSIFIED-001** | 2026-12-29 | "`XDS 0x01:0x05` break exit lags visual return by ~15–20s." | Exact `PTS` audit (`PER 0002`) showed `+0.8–1.4s` on standard breaks; the ~19s case was actually **`-18.8s` early** because `XDS` flipped at the start of an uncaptioned 19s syndicated return bumper (`+0.7s` to first spoken line). Original error came from 3s byte-offset polling. |
-| **FALSIFIED-002** | 2026-12-30 | "Bare `EIA-608 PaintOn` (`0x14 0x29`) implies a commercial." | An SD classic-TV subchannel on the tested CBS multiplex ran continuous `PaintOn` across a Western TV show (`6` cues in `15.5s`, `0 PopOn`); paid religious programming emitted 3-cue `PaintOn` chains; scripted drama Act returns emit single-cue `PaintOn → PopOn` (`INV-301`). |
+| **FALSIFIED-002** | 2026-12-30 | "Bare `EIA-608 PaintOn` (`0x14 0x29`) implies a commercial." | An SD classic-TV subchannel on the tested CBS multiplex ran continuous `PaintOn` across a Western TV show (`6` cues in `15.5s`, `0 PopOn`); paid religious programming emitted 3-cue `PaintOn` chains; scripted drama Act returns & show bumpers emit single-cue `PaintOn → PopOn`, and drama Act-ends emit clean non-reverting `PaintOn` (`INV-202`). |
 | **FALSIFIED-003** | 2026-12-30 | "`ENM → RCL → EDM → PaintOn` (`14 2E → 14 20 → 14 2C → 14 29`) in a single burst is a commercial `.SCC` preamble." | Audited across all `162` tested ABC affiliate hits: appeared on only `17 / 162` (`10.5%`), and `0 / 5` on the tested ION multiplex (`prev=[]`). `PTS` inspection proved it was a **GOP-flush `observed_at_utc_ms` quantization artifact** merging the affiliate's local splice-flush (`142c/1c2c/142e/1c2e[/1420]`) with the commercial's `EDM → PaintOn` arriving `300–634 ms` later. |
 | **FALSIFIED-004** | 2026-12-29 | "Bare `PMT` version increments mark program transitions." | Observed mid-show `PMT` version roll (`v=31 → v=0`, unchanged `TV-G` advisory) 5 minutes into a syndicated program (`PER 0002`). |
-| **FALSIFIED-005** | 2026-12-29 | "`AC-3 acmod`/`dialnorm` or `DTG1` AFD universally shift at commercial breaks." | Zero transitions across 19 continuous hours on the tested ABC affiliate (`INV-307`). |
-| **FALSIFIED-006** | 2026-12-30 | "`CEA-708` `DLW` / `DF(vis=1)` act as an independent signal from `EIA-608` on all stations." | Frame-by-frame audit on the tested ABC affiliate proved `CEA-708` is a 1-frame-delayed (`+16.7ms`) real-time 608→708 up-converter (`col_count == 32`, 2 chars/packet). `DLW` mirrors `608 EDM/RCL/RDC`; `DF(vis=1)` mirrors `608 PaintOn`. |
+| **FALSIFIED-005** | 2026-12-29 | "`AC-3 acmod`/`dialnorm` or `DTG1` AFD universally shift at commercial breaks." | Zero `AC-3` shifts across all 5 tested primary HD feeds (`INV-203`); zero `DTG1` AFD shifts on 3 confirmed constant primary HD feeds (`ABC`, `CBS`, `ION`; `FOX` unverified pre-Wave-2; `INV-308` is NBC-affiliate-specific). |
+| **FALSIFIED-006** | 2026-12-30 | "`CEA-708` `DLW` / `DF(vis=1)` act as an independent signal from `EIA-608` on all stations." | Confirmed across all 5 tested networks (`14,418 / 14,418` `DefineWindow` commands `col_count == 32`, `INV-203`): `CEA-708` on these primary HD feeds is a real-time 608→708 up-converter (`±1`-frame pipeline offset). |
+| **FALSIFIED-007** | 2026-12-30 | "The tested CBS affiliate omits `PSIP ETT` extended descriptions (`0` events)." | Wire-driven `--filter auto` following `MGT` captured `32` `EIT` (`0x1388–0x138F`) and `81` real `ETT` (`0x13EC–0x13F3`) descriptions in 25s with `0` discontinuities (`PER 0003`). **Two distinct root causes** blinded earlier sessions: (1) `PER 0002`'s unfiltered 20s capture landed inside CBS's slow/bursty `ETT` carousel dead window (`11.3s` silence / `18.3s` to `ETT-0` even in the 25s probe); (2) the Dec 30 53m/1h filtered captures dropped both `EIT` and `ETT` via a hardcoded `0x1d00–0x1e80` filter. |
 
 ---
 
-## 5. Active Falsification Queue (Multi-Tower Verification Plan)
+## 5. Active Falsification Queue (Remaining Open Tests)
 
-Before promoting any Tier 3 invariant to Tier 2 (or opening a Stage 1 `broadcast-truth-signals` RFC), run the following measurements across 1-hour clean captures of **ION, CBS, NBC, and FOX** *(requires `aircheck-wire` with `MAX_GOP_PICTURES = 256`, `temporal_reference` wraparound handling, CC1/CC2 separation + null-reset `last_ctrl`, and `708 Reset 0x8F` decoding — landed in `aircheck-wire` on 2026-12-30 — plus clean RF with zero `gop_buffer_overflow`)*:
+Items closed by `PER 0003` (`PaintOn → PopOn` clean replication on ABC + ION corroborated by FOX/CBS/NBC with exact `PTS`, ION drama `27/27` Act-return/Act-end audit, 5-network `CEA-708` up-conversion/`CLW`/`Reset` and `AC-3` stability, and CBS `MGT`/`ETT` dual root cause) have been promoted or archived above. The following questions remain open before designing a Stage 1 `broadcast-truth-signals` classifier:
 
-1. **Spot-level `PaintOn → PopOn` recall & `PopOn`-only ad rate:** Audit 2–3 full pods per network, counting (a) `PaintOn → PopOn` spots, (b) `PopOn`-only captioned spots, (c) uncaptioned spots/promos, and (d) continuous-`PaintOn` programs; re-measure `PaintOn → PopOn` reversion deltas on exact `pts_90khz`.
-2. **Drama Act-return / cold-open `PaintOn → PopOn` disambiguation:** Measure non-commercial `PaintOn → PopOn` frequency and delta from preceding ad spots; test whether casing shifts (Mixed-Case vs. ALL-CAPS), `PAC` row / `708` anchor jumps, or `708` window styles cleanly separate Act returns from commercials.
-3. **National-pod vs. local-avail `XDS` architecture:** Determine per network whether `XDS 0x01:0x05` stays rated across national pods (as on ABC) or drops to `None`, and whether NBC's live `XDS 0x01:0x03 ProgramName` clears during commercial breaks.
-4. **Local playout splice-clear fingerprints:** Check CBS, NBC, and FOX for affiliate-style (`INV-305`) multi-service `708 CLW(0xFF)`, `DLW(0xFF)`, `Reset (0x8F)`, or `0x1C` CC2 sweeps on uncaptioned local breaks, plus full-hour `AC-3` and `DTG1` AFD stability.
-5. **Native `CEA-708` vs. 608→708 up-conversion:** Check `col_count` (`32` vs. `42`) and packetization cadence per network to learn which networks carry native 708 geometry.
-6. **Live `RollUp` show breaks across networks:** Compare `RollUp → PopOn` vs. `PaintOn → PopOn` recall and entry latency on CBS, NBC, and FOX daytime news/talk/live sports.
+1. **National-pod vs. local-avail `XDS` architecture on CBS, NBC, and FOX primetime/syndicated shows:** Capture clean 1h rated primetime/syndicated blocks on CBS, NBC, and FOX to determine whether `XDS 0x01:0x05` stays rated across national pods (as on ABC `INV-303`) or drops to `None`, whether CBS carries `XDS 0x01:0x05` on clean primary HD rated drama, and whether NBC's live `XDS 0x01:0x03 ProgramName` clears during breaks.
+2. **FOX primary HD `DTG1` AFD re-capture under Wave 2 (`819f7e3+`):** Verify whether FOX primary HD truly omits `DTG1` or transmits Sequence/GOP-level `DTG1` that pre-Wave-2 `bcb3ab8` silently dropped.
+3. **`INV-304` (`RollUp → PopOn|PaintOn`) Tier-2 gate:** Collect `>= 5` caught live-news breaks each on CBS and FOX, and design guards separating commercial breaks from `RollUp → PopOn` program-genre transitions (`NBC daytime t=2853.7s`) and mid-pod `RollUp(2)` commercials.
+4. **Drama Act-return & show-bumper `PaintOn → PopOn` disambiguation:** Evaluate combining post-pulse sustained `PopOn` duration, caption row/anchor geometry, `XDS`, and text casing (accounting for the `1 / 17` ALL-CAPS ad counterexample) to separate Act returns and return bumpers from commercial spots.
+5. **NBC `DTG1` AFD (`INV-308`) & `CEA-708 DLW(0xFF)` behavior outside local news:** Measure `INV-308` precision and recall during rated primetime drama/comedy on the tested NBC affiliate, and check whether NBC's `DLW(0xFF)` (`20–21`/hr on `s1`, `9`/hr on `s3`) aligns with segment boundaries or acts as an idle clear.
+6. **Clean low-TE replication on CBS daytime & NBC:** Re-capture CBS rated drama and NBC primetime under `< 0.1% TE` RF conditions to verify spot-level recall unaffected by RF dropouts.

@@ -24,7 +24,7 @@ Every entry in `broadcast-signal-invariants.md` must include five concrete field
 2. **Causal Mechanism:** Explain *why* the signal behaves that way—distinguishing physical/wire constraints (2B/frame EIA-608 pre-roll floor), regulatory mandates (`47 CFR § 79.1`, `§ 15.120`), multi-vendor industry QC specs, and single-plant master-control hardware behavior.
 3. **Evidence & Honest Denominators:** State corpus duration, number of distinct RF multiplexes/networks, program genres covered, and **both precision and recall**. Explicitly state any exclusions from denominators (for example, separating full local newscasts from commercial breaks inside `XDS == None` spans).
 4. **Boundary Conditions & Known Counterexamples:** Every behavioral invariant must state *where it breaks*. If a signal triggers on drama Act returns or fails on uncaptioned local breaks, state that failure mode right next to the claim—never hide it in a footnote.
-5. **Parser & Measurement Dependencies:** Note which parser assumptions or clock domains the measurement relies on (e.g., `pts_90khz` rather than GOP-flushed `observed_at_utc_ms`; `MAX_GOP_PICTURES >= 256`; CC1 vs. CC2 separation).
+5. **Parser & Measurement Dependencies:** Note which parser assumptions or clock domains the measurement relies on (e.g., signed 33-bit `pts_90khz` rather than host `observed_at_utc_ms`; anchor-interval MPEG-2 reordering; Sequence/GOP-level `DTG1` retention; CC1 vs. CC2 separation).
 
 ---
 
