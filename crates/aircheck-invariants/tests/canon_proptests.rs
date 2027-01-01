@@ -11,15 +11,17 @@ use aircheck_corpus::{
 use aircheck_invariants::{
     AiringPrior, AuditOptions, CONTEXT_SCHEMA_VERSION, Cea708Mode, Cea708Profile, ChannelContext,
     GuideSource, MultiplexMatch, MultiplexProfile, PROFILE_SCHEMA_VERSION, PmtAdvisoryExpectation,
-    ProgramMatch, ProgramProfile, RangeI64, SessionContext, SessionFacts, StationProfileSet,
-    Verdict, XdsArchetype, evaluate_batch, evaluate_session, exit_codes, render_markdown,
-    synthesize_candidate_profile, synthesize_psip_context, merge_candidate_profile,
+    ProgramMatch, ProgramProfile, RangeI64, SchedulePriors, SessionContext, SessionFacts,
+    StationProfileSet, Verdict, XdsAdBusMode, evaluate_batch, evaluate_session, exit_codes,
+    infer_observed_xds_ad_bus, merge_candidate_profile, render_markdown,
+    synthesize_candidate_profile, synthesize_psip_context,
 };
 use aircheck_wire::{
     Ac3AudioCodingMode, Ac3Header, Cea608Channel, Cea608Frame, Cea608Mode, Cea608Op, Cea608Pac,
     Cea708Command, Cea708Packet, Cea708ServiceBlock, Cea708WindowDef, ContentAdvisory,
     DiscontinuityKind, EitEvent, PmtStream, PmtTable, PsipEit, PsipEtt, PsipStt, PsipTvct,
-    RawBytes, StreamTime, TvctChannel, WireEvent, XdsDecoded, XdsPacket, psip::GPS_EPOCH_UNIX_SECS,
+    RawBytes, Scte35Info, StreamTime, TvctChannel, WireEvent, XdsDecoded, XdsPacket,
+    psip::GPS_EPOCH_UNIX_SECS,
 };
 use proptest::prelude::*;
 
@@ -201,6 +203,14 @@ fn rated_non_live_context(source: GuideSource) -> SessionContext {
     }
 }
 
+fn empty_priors(source: GuideSource) -> SchedulePriors {
+    SchedulePriors::from_single(empty_context(source))
+}
+
+fn rated_non_live_priors(source: GuideSource) -> SchedulePriors {
+    SchedulePriors::from_single(rated_non_live_context(source))
+}
+
 fn arch_a_catalog() -> StationProfileSet {
     StationProfileSet {
         schema_version: PROFILE_SCHEMA_VERSION,
@@ -224,7 +234,7 @@ fn arch_a_catalog() -> StationProfileSet {
                     short_name: None,
                 },
                 pmt_advisory: Some(PmtAdvisoryExpectation::Present),
-                xds_archetype: Some(XdsArchetype::ExplicitNone),
+                xds_ad_bus: Some(XdsAdBusMode::InjectsNone),
                 afd_mode: None,
                 ac3_tracks: vec![],
                 cea708_profile: Some(Cea708Profile {
@@ -241,7 +251,7 @@ proptest! {
     #[test]
     fn inv202_clean_painton_passes_across_33bit_pts_wraparound(
         start_pts in 0u64..=PTS_MASK,
-        rev_ms in 170u64..=3260u64,
+        rev_ms in 170u64..=4490u64,
     ) {
         let rev_ticks = rev_ms * 90;
         let pop_pts = start_pts.wrapping_add(rev_ticks) & PTS_MASK;
@@ -255,7 +265,7 @@ proptest! {
             records,
             false,
         );
-        let rep = evaluate_session(&facts, &empty_context(GuideSource::PsipOnly), None, &AuditOptions::default());
+        let rep = evaluate_session(&facts, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default());
         let o = rep.outcomes.iter().find(|o| o.invariant_id == "INV-202").expect("INV-202 outcome");
         prop_assert_eq!(o.verdict, Verdict::Pass);
     }
@@ -263,13 +273,13 @@ proptest! {
     #[test]
     fn inv202_clean_outlier_violates_and_rf_burst_downgrades_to_unverified_rf(
         start_pts in 0u64..=PTS_MASK,
-        rev_ms in 3350u64..=5400u64,
+        rev_ms in 4550u64..=5400u64,
         te_burst in 1usize..=50usize,
     ) {
         let rev_ticks = rev_ms * 90;
         let pop_pts = start_pts.wrapping_add(rev_ticks) & PTS_MASK;
 
-        // 1. Clean (0-TE) pulse exceeding 3.27s ceiling -> Violated (ANOMALY, exit 3).
+        // 1. Clean (0-TE) pulse exceeding 4.50s ceiling -> Violated (ANOMALY, exit 3).
         let clean_recs = vec![
             pmt_rec(0, 3, Some("TV-14")),
             mode_rec(1, 3, start_pts, Cea608Mode::PaintOn, "Long ad cue"),
@@ -280,7 +290,7 @@ proptest! {
             clean_recs.clone(),
             false,
         );
-        let rep_clean = evaluate_session(&facts_clean, &empty_context(GuideSource::PsipOnly), None, &AuditOptions::default());
+        let rep_clean = evaluate_session(&facts_clean, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default());
         let o_clean = rep_clean.outcomes.iter().find(|o| o.invariant_id == "INV-202").unwrap();
         prop_assert_eq!(o_clean.verdict, Verdict::Violated);
         let batch_clean = evaluate_batch(vec![rep_clean], &AuditOptions::default());
@@ -308,7 +318,7 @@ proptest! {
             noisy_recs,
             false,
         );
-        let rep_noisy = evaluate_session(&facts_noisy, &empty_context(GuideSource::PsipOnly), None, &AuditOptions::default());
+        let rep_noisy = evaluate_session(&facts_noisy, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default());
         let o_noisy = rep_noisy.outcomes.iter().find(|o| o.invariant_id == "INV-202").unwrap();
         prop_assert_eq!(o_noisy.verdict, Verdict::UnverifiedRf);
 
@@ -385,7 +395,7 @@ fn five_frame_sync_dot_wake_is_not_flagged_as_commercial_violation() {
         records,
         false,
     );
-    let rep = evaluate_session(&facts, &empty_context(GuideSource::PsipOnly), None, &AuditOptions::default());
+    let rep = evaluate_session(&facts, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default());
     let o = rep.outcomes.iter().find(|o| o.invariant_id == "INV-202").unwrap();
     assert_eq!(o.verdict, Verdict::Pass);
     assert_eq!(o.evidence["sync_dot_wakes"].as_u64(), Some(1));
@@ -475,7 +485,7 @@ fn context_suspect_contract_for_external_psip_curated_and_popon_non_downgrade() 
     // 1. ExternalEpg -> ContextSuspect.
     let rep_ext = evaluate_session(
         &overrun_facts,
-        &rated_non_live_context(GuideSource::ExternalEpg),
+        &rated_non_live_priors(GuideSource::ExternalEpg),
         Some(&cat),
         &opts,
     );
@@ -485,28 +495,28 @@ fn context_suspect_contract_for_external_psip_curated_and_popon_non_downgrade() 
     // 2. PsipOnly -> ALSO ContextSuspect (RFC 0002 settled Stage 2 rule!).
     let rep_psip = evaluate_session(
         &overrun_facts,
-        &rated_non_live_context(GuideSource::PsipOnly),
+        &rated_non_live_priors(GuideSource::PsipOnly),
         Some(&cat),
         &opts,
     );
     let inv204_psip = rep_psip.outcomes.iter().find(|o| o.invariant_id == "INV-204").unwrap();
     assert_eq!(inv204_psip.verdict, Verdict::ContextSuspect);
 
-    // 3. ManualCurated -> NEVER ContextSuspect, AND surfaces xds_archetype DRIFT!
+    // 3. ManualCurated -> NEVER ContextSuspect, AND surfaces xds_ad_bus DRIFT!
     let rep_cur = evaluate_session(
         &overrun_facts,
-        &rated_non_live_context(GuideSource::ManualCurated),
+        &rated_non_live_priors(GuideSource::ManualCurated),
         Some(&cat),
         &opts,
     );
     let inv204_cur = rep_cur.outcomes.iter().find(|o| o.invariant_id == "INV-204").unwrap();
     assert_ne!(inv204_cur.verdict, Verdict::ContextSuspect);
     assert!(
-        rep_cur.drift.iter().any(|d| d.field == "xds_archetype"),
-        "ManualCurated ground truth must surface xds_archetype DRIFT on stuck-None wire"
+        rep_cur.drift.iter().any(|d| d.field == "xds_ad_bus"),
+        "ManualCurated ground truth must surface xds_ad_bus DRIFT on stuck-None wire"
     );
 
-    // 4. Sustained PopOn with 0 XDS on profiled Archetype-A station -> NEVER ContextSuspect, fires DRIFT!
+    // 4. Sustained PopOn with 0 XDS on profiled InjectsNone station -> NEVER ContextSuspect, fires DRIFT!
     let mut popon_recs = vec![pmt_rec(0, 3, Some("TV-G"))];
     for i in 0..30u64 {
         popon_recs.push(mode_rec(
@@ -524,15 +534,15 @@ fn context_suspect_contract_for_external_psip_curated_and_popon_non_downgrade() 
     );
     let rep_pop = evaluate_session(
         &popon_facts,
-        &rated_non_live_context(GuideSource::ExternalEpg),
+        &rated_non_live_priors(GuideSource::ExternalEpg),
         Some(&cat),
         &opts,
     );
     let inv204_pop = rep_pop.outcomes.iter().find(|o| o.invariant_id == "INV-204").unwrap();
     assert_ne!(inv204_pop.verdict, Verdict::ContextSuspect);
     assert!(
-        rep_pop.drift.iter().any(|d| d.field == "xds_archetype"),
-        "expected xds_archetype DRIFT when PopOn confirms scripted show with missing XDS"
+        rep_pop.drift.iter().any(|d| d.field == "xds_ad_bus"),
+        "expected xds_ad_bus DRIFT when PopOn confirms scripted show with missing XDS"
     );
     let batch_pop = evaluate_batch(vec![rep_pop], &opts);
     assert_eq!(batch_pop.exit_code, exit_codes::DRIFT);
@@ -549,7 +559,7 @@ fn sigkill_incomplete_session_and_gop_overflow_gating() {
     assert!(!facts_killed.session_complete);
     let rep_killed = evaluate_session(
         &facts_killed,
-        &empty_context(GuideSource::PsipOnly),
+        &empty_priors(GuideSource::PsipOnly),
         None,
         &AuditOptions::default(),
     );
@@ -577,7 +587,7 @@ fn sigkill_incomplete_session_and_gop_overflow_gating() {
         recs_ovf,
         false,
     );
-    let rep_ovf = evaluate_session(&facts_ovf, &empty_context(GuideSource::PsipOnly), None, &AuditOptions::default());
+    let rep_ovf = evaluate_session(&facts_ovf, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default());
     assert_eq!(
         rep_ovf.outcomes.iter().find(|o| o.invariant_id == "INV-104").unwrap().verdict,
         Verdict::Violated
@@ -595,7 +605,7 @@ fn sigkill_incomplete_session_and_gop_overflow_gating() {
         allow_legacy_gop_overflow: true,
         ..Default::default()
     };
-    let rep_legacy = evaluate_session(&facts_ovf, &empty_context(GuideSource::PsipOnly), None, &legacy_opts);
+    let rep_legacy = evaluate_session(&facts_ovf, &empty_priors(GuideSource::PsipOnly), None, &legacy_opts);
     assert_eq!(
         rep_legacy.outcomes.iter().find(|o| o.invariant_id == "INV-104").unwrap().verdict,
         Verdict::UnverifiedRf
@@ -683,10 +693,10 @@ fn native_42col_public_tv_triggers_anomaly_then_passes_once_profiled() {
         },
     ));
     let facts = SessionFacts::from_records(manifest, recs, false);
-    let ctx = synthesize_psip_context(&facts);
+    let priors = SchedulePriors::psip_only(synthesize_psip_context(&facts));
 
     // 1. Unprofiled -> INV-203 emits ANOMALY (exit 3).
-    let rep1 = evaluate_session(&facts, &ctx, None, &AuditOptions::default());
+    let rep1 = evaluate_session(&facts, &priors, None, &AuditOptions::default());
     assert_eq!(
         rep1.outcomes.iter().find(|o| o.invariant_id == "INV-203").unwrap().verdict,
         Verdict::Violated
@@ -694,7 +704,7 @@ fn native_42col_public_tv_triggers_anomaly_then_passes_once_profiled() {
     assert_eq!(evaluate_batch(vec![rep1], &AuditOptions::default()).exit_code, exit_codes::ANOMALY);
 
     // 2. Synthesize candidate profile -> includes native_42col & bsmod=4 -> re-audit passes (exit 0)!
-    let cand = synthesize_candidate_profile(&facts, &ctx).expect("candidate profile");
+    let cand = synthesize_candidate_profile(&facts, &priors).expect("candidate profile");
     assert_eq!(cand.programs[0].cea708_profile.as_ref().unwrap().mode, Cea708Mode::Native42col);
     assert_eq!(cand.programs[0].ac3_tracks[0].bsmod, 4);
     assert_eq!(cand.programs[0].pmt_advisory, Some(PmtAdvisoryExpectation::Absent));
@@ -703,7 +713,7 @@ fn native_42col_public_tv_triggers_anomaly_then_passes_once_profiled() {
         schema_version: PROFILE_SCHEMA_VERSION,
         multiplexes: vec![cand],
     };
-    let rep2 = evaluate_session(&facts, &ctx, Some(&cat), &AuditOptions::default());
+    let rep2 = evaluate_session(&facts, &priors, Some(&cat), &AuditOptions::default());
     assert_eq!(
         rep2.outcomes.iter().find(|o| o.invariant_id == "INV-203").unwrap().verdict,
         Verdict::Pass
@@ -835,7 +845,7 @@ fn only_exceptions_hides_partial_queue_progress_and_shows_reached_milestone() {
             recs,
             false,
         );
-        evaluate_session(&facts, &empty_context(GuideSource::PsipOnly), None, &AuditOptions::default())
+        evaluate_session(&facts, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default())
     };
 
     let only_exc = AuditOptions {
@@ -922,7 +932,12 @@ fn scheduled_news_straddling_syndicated_show_does_not_trigger_false_context_susp
             ],
         }],
     };
-    let rep = evaluate_session(&facts, &straddle_ctx, None, &AuditOptions::default());
+    let rep = evaluate_session(
+        &facts,
+        &SchedulePriors::from_single(straddle_ctx),
+        None,
+        &AuditOptions::default(),
+    );
     let inv302 = rep.outcomes.iter().find(|o| o.invariant_id == "INV-302").unwrap();
     assert_eq!(inv302.verdict, Verdict::Pass);
 }
@@ -964,7 +979,7 @@ fn archetype_a_boundary_silence_graze_passes_while_sustained_silence_violates() 
         graze_recs,
         false,
     );
-    let rep_graze = evaluate_session(&facts_graze, &empty_context(GuideSource::PsipOnly), None, &AuditOptions::default());
+    let rep_graze = evaluate_session(&facts_graze, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default());
     let inv204_graze = rep_graze.outcomes.iter().find(|o| o.invariant_id == "INV-204").unwrap();
     assert_eq!(inv204_graze.verdict, Verdict::Pass);
 
@@ -997,7 +1012,7 @@ fn archetype_a_boundary_silence_graze_passes_while_sustained_silence_violates() 
         mixed_recs,
         false,
     );
-    let rep_mixed = evaluate_session(&facts_mixed, &empty_context(GuideSource::PsipOnly), None, &AuditOptions::default());
+    let rep_mixed = evaluate_session(&facts_mixed, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default());
     let inv204_mixed = rep_mixed.outcomes.iter().find(|o| o.invariant_id == "INV-204").unwrap();
     assert_eq!(inv204_mixed.verdict, Verdict::Violated);
 }
@@ -1047,7 +1062,7 @@ fn extended_cea708_service_beacons_excluded_from_profile_and_merge_unions_progra
         recs_a,
         false,
     );
-    let mut cand_a = synthesize_candidate_profile(&facts_a, &empty_context(GuideSource::PsipOnly)).unwrap();
+    let mut cand_a = synthesize_candidate_profile(&facts_a, &empty_priors(GuideSource::PsipOnly)).unwrap();
     assert_eq!(cand_a.programs[0].cea708_profile.as_ref().unwrap().active_services, vec![1]);
 
     // Second session observes program 7 on the same RF carrier.
@@ -1061,7 +1076,7 @@ fn extended_cea708_service_beacons_excluded_from_profile_and_merge_unions_progra
         recs_b,
         false,
     );
-    let cand_b = synthesize_candidate_profile(&facts_b, &empty_context(GuideSource::PsipOnly)).unwrap();
+    let cand_b = synthesize_candidate_profile(&facts_b, &empty_priors(GuideSource::PsipOnly)).unwrap();
     merge_candidate_profile(&mut cand_a, cand_b);
     let prog_nums: Vec<Option<u16>> = cand_a.programs.iter().map(|p| p.matcher.program_number).collect();
     assert_eq!(prog_nums, vec![Some(3), Some(7)]);
@@ -1168,7 +1183,7 @@ fn colleague_blocker_regressions_inv202_inv305_inv308_and_stuck_none_drift() {
         inv202_recs,
         false,
     );
-    let inv202_rep = evaluate_session(&inv202_facts, &empty_context(GuideSource::PsipOnly), None, &opts);
+    let inv202_rep = evaluate_session(&inv202_facts, &empty_priors(GuideSource::PsipOnly), None, &opts);
     let o202 = inv202_rep.outcomes.iter().find(|o| o.invariant_id == "INV-202").unwrap();
     assert_eq!(o202.verdict, Verdict::Pass, "unexpected INV-202 failure: {}", o202.summary);
     assert_eq!(o202.evidence["sync_dot_wakes"].as_u64(), Some(1));
@@ -1212,7 +1227,7 @@ fn colleague_blocker_regressions_inv202_inv305_inv308_and_stuck_none_drift() {
         afd_recs,
         false,
     );
-    let afd_rep = evaluate_session(&afd_facts, &empty_context(GuideSource::PsipOnly), Some(&cat), &opts);
+    let afd_rep = evaluate_session(&afd_facts, &empty_priors(GuideSource::PsipOnly), Some(&cat), &opts);
     let o308 = afd_rep.outcomes.iter().find(|o| o.invariant_id == "INV-308").unwrap();
     assert_eq!(o308.verdict, Verdict::Pass);
 
@@ -1244,11 +1259,11 @@ fn colleague_blocker_regressions_inv202_inv305_inv308_and_stuck_none_drift() {
         clw_recs,
         false,
     );
-    let clw_rep = evaluate_session(&clw_facts, &empty_context(GuideSource::PsipOnly), Some(&cat), &opts);
+    let clw_rep = evaluate_session(&clw_facts, &empty_priors(GuideSource::PsipOnly), Some(&cat), &opts);
     let o305 = clw_rep.outcomes.iter().find(|o| o.invariant_id == "INV-305").unwrap();
     assert_eq!(o305.verdict, Verdict::Violated);
 
-    // 4. Stuck on XDS=None during confirmed PopOn rated show -> fires xds_archetype DRIFT!
+    // 4. Stuck on XDS=None during confirmed PopOn rated show -> fires xds_ad_bus DRIFT!
     let mut stuck_recs = vec![pmt_rec(0, 3, Some("TV-G")), xds_rating_rec(1, 3, 90_000, "None")];
     for i in 0..30u64 {
         stuck_recs.push(mode_rec(
@@ -1266,13 +1281,858 @@ fn colleague_blocker_regressions_inv202_inv305_inv308_and_stuck_none_drift() {
     );
     let stuck_rep = evaluate_session(
         &stuck_facts,
-        &rated_non_live_context(GuideSource::ExternalEpg),
+        &rated_non_live_priors(GuideSource::ExternalEpg),
         Some(&cat),
         &opts,
     );
     assert!(
-        stuck_rep.drift.iter().any(|d| d.field == "xds_archetype" && d.observed == "none_only"),
-        "expected none_only xds_archetype DRIFT, got: {:?}",
+        stuck_rep.drift.iter().any(|d| d.field == "xds_ad_bus" && d.observed == "none_only"),
+        "expected none_only xds_ad_bus DRIFT, got: {:?}",
         stuck_rep.drift
     );
+}
+
+#[test]
+fn schedule_priors_surface_external_vs_psip_disagreement_and_suppress_false_drift() {
+    // Reproduces holiday preemption: external EPG lists "Today 3rd Hour" while on-wire PSIP EIT
+    // carries "NBC Special: 138th Rose Parade". Neither source shadows the other.
+    let mut recs = vec![pmt_rec(0, 3, None)];
+    for i in 0..30u64 {
+        recs.push(mode_rec(
+            10 + i,
+            3,
+            (i + 1) * 10 * 90_000,
+            Cea608Mode::PopOn,
+            "Parade float commentary",
+        ));
+    }
+    let facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        recs,
+        false,
+    );
+    let ext = SessionContext {
+        schema_version: CONTEXT_SCHEMA_VERSION,
+        captured_at_utc_ms: 1_798_700_000_000,
+        guide_source: GuideSource::ExternalEpg,
+        provider: Some("cloud-epg".to_string()),
+        broadcast_start_utc_s: None,
+        rf_channel: Some(24),
+        channels: vec![ChannelContext {
+            virtual_channel: "4.1".to_string(),
+            program_number: Some(3),
+            airings: vec![AiringPrior {
+                title: "Today 3rd Hour".to_string(),
+                episode_title: None,
+                description: None,
+                start_utc_s: 1_798_700_000,
+                duration_s: 3600,
+                categories: vec![],
+                genres: vec!["Talk".to_string()],
+                tags: vec![],
+                content_rating: Some("TV-G".to_string()),
+                series_id: None,
+                is_live: false,
+                is_new: false,
+            }],
+        }],
+    };
+    let psip = SessionContext {
+        schema_version: CONTEXT_SCHEMA_VERSION,
+        captured_at_utc_ms: 1_798_700_000_000,
+        guide_source: GuideSource::PsipOnly,
+        provider: None,
+        broadcast_start_utc_s: None,
+        rf_channel: Some(24),
+        channels: vec![ChannelContext {
+            virtual_channel: "4.1".to_string(),
+            program_number: Some(3),
+            airings: vec![AiringPrior {
+                title: "NBC Special: 138th Rose Parade".to_string(),
+                episode_title: None,
+                description: None,
+                start_utc_s: 1_798_700_000,
+                duration_s: 7200,
+                categories: vec![],
+                genres: vec![],
+                tags: vec![],
+                content_rating: Some("TV-PG".to_string()),
+                series_id: None,
+                is_live: false,
+                is_new: false,
+            }],
+        }],
+    };
+    let priors = SchedulePriors::from_parts(Some(ext), psip);
+    let cat = arch_a_catalog();
+    let only_exc = AuditOptions {
+        only_exceptions: true,
+        ..Default::default()
+    };
+    let rep = evaluate_session(&facts, &priors, Some(&cat), &only_exc);
+
+    assert_eq!(rep.prior_disagreements.len(), 1);
+    assert_eq!(rep.prior_disagreements[0].program, 3);
+    assert!(
+        rep.drift.is_empty(),
+        "prior disagreement must suppress false pmt_advisory/xds_ad_bus DRIFT, got: {:?}",
+        rep.drift
+    );
+    let inv102 = rep.outcomes.iter().find(|o| o.invariant_id == "INV-102").unwrap();
+    assert_eq!(inv102.evidence["prior_disagreements"].as_array().map(Vec::len), Some(1));
+
+    let batch = evaluate_batch(vec![rep], &only_exc);
+    assert_eq!(batch.exit_code, exit_codes::CLEAN);
+    let md = render_markdown(&batch, &only_exc);
+    assert!(md.contains("PRIOR_DISAGREEMENT"), "expected PRIOR_DISAGREEMENT in markdown:\n{md}");
+    assert!(md.contains("138th Rose Parade"));
+}
+
+#[test]
+fn tuner_telemetry_step_drop_detects_antenna_fall_and_ignores_transient_glitches() {
+    let mut recs = vec![pmt_rec(0, 3, Some("TV-14"))];
+    let mut seq = 1u64;
+    let push_telem = |recs: &mut Vec<CorpusRecord>, seq: &mut u64, ts_ms: i64, ss: u8, snq: u8, seq_q: u8| {
+        recs.push(CorpusRecord {
+            session_id: "synth-session".to_string(),
+            seq: *seq,
+            observed_at_utc_ms: Some(ts_ms),
+            byte_offset: *seq * 188,
+            stream_time: StreamTime::default(),
+            stt_utc_ms: None,
+            program: None,
+            pid: None,
+            event: CorpusEvent::TunerTelemetry {
+                signal_strength: Some(ss),
+                signal_quality: Some(snq),
+                symbol_quality: Some(seq_q),
+                raw_status: format!("ss={ss} snq={snq} seq={seq_q}"),
+            },
+        });
+        *seq += 1;
+    };
+
+    // Baseline healthy telemetry (SS=100, SNQ=85, SEQ=100) with one ignored transient zero-seq lock tick.
+    for i in 0..5i64 {
+        push_telem(&mut recs, &mut seq, 1_798_700_000_000 + i * 15_000, 100, 85, 100);
+    }
+    push_telem(&mut recs, &mut seq, 1_798_700_075_000, 70, 30, 0); // seq==0 ignored
+    push_telem(&mut recs, &mut seq, 1_798_700_090_000, 100, 85, 100);
+    // Physical antenna fall: sudden sustained drop to SS=90, SNQ=67.
+    let drop_ts = 1_798_700_105_000i64;
+    for i in 0..6i64 {
+        push_telem(&mut recs, &mut seq, drop_ts + i * 15_000, 90, 67, 100);
+    }
+
+    let facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        recs,
+        false,
+    );
+    assert_eq!(facts.rf.tuner.step_drops.len(), 1);
+    let drop = &facts.rf.tuner.step_drops[0];
+    assert_eq!(drop.observed_at_utc_ms, drop_ts);
+    assert_eq!(drop.ss_before, 100);
+    assert_eq!(drop.ss_after, 90);
+    assert_eq!(drop.snq_before, 85);
+    assert_eq!(drop.snq_after, 67);
+
+    let cat = arch_a_catalog();
+    let rep = evaluate_session(&facts, &empty_priors(GuideSource::PsipOnly), Some(&cat), &AuditOptions::default());
+    assert!(
+        rep.drift.iter().any(|d| d.field == "rf_telemetry_step_drop"),
+        "expected rf_telemetry_step_drop DRIFT, got: {:?}",
+        rep.drift
+    );
+    assert!(rep.tuner_rf.is_some());
+    assert_eq!(evaluate_batch(vec![rep], &AuditOptions::default()).exit_code, exit_codes::DRIFT);
+}
+
+#[test]
+fn unrated_xds_none_in_acts_with_silent_vanc_breaks_passes_inv204() {
+    // Reproduces syndicated unrated tape (e.g. Entertainment Tonight): continuous XDS=None during
+    // show acts, cutting to XDS-free local ads (3 clean 123s XdsResumed events).
+    let mut recs = vec![
+        pmt_rec(0, 3, None),
+        xds_rating_rec(1, 3, 10 * 90_000, "None"),
+        xds_rating_rec(2, 3, 400 * 90_000, "None"),
+    ];
+    for i in 0..30u64 {
+        recs.push(mode_rec(
+            100 + i,
+            3,
+            (i + 1) * 10 * 90_000,
+            Cea608Mode::PopOn,
+            "Syndicated entertainment line",
+        ));
+    }
+    for (idx, t_res) in [(0u64, 300u64), (1, 700), (2, 1100)] {
+        recs.push(CorpusRecord {
+            session_id: "synth-session".to_string(),
+            seq: 10 + idx * 2,
+            observed_at_utc_ms: Some(1_798_700_000_000 + (t_res as i64) * 1000),
+            byte_offset: 1000,
+            stream_time: StreamTime { pcr_90khz: Some((t_res - 100) * 90_000), pts_90khz: Some((t_res - 100) * 90_000) },
+            stt_utc_ms: None,
+            program: Some(3),
+            pid: Some(VIDEO_PID),
+            event: CorpusEvent::XdsSilence { program: 3, silent_seconds: 20, last_vchip_pts_90khz: None },
+        });
+        recs.push(CorpusRecord {
+            session_id: "synth-session".to_string(),
+            seq: 11 + idx * 2,
+            observed_at_utc_ms: Some(1_798_700_000_000 + (t_res as i64) * 1000),
+            byte_offset: 1200,
+            stream_time: StreamTime { pcr_90khz: Some(t_res * 90_000), pts_90khz: Some(t_res * 90_000) },
+            stt_utc_ms: None,
+            program: Some(3),
+            pid: Some(VIDEO_PID),
+            event: CorpusEvent::XdsResumed { program: 3, silent_seconds: 123, last_vchip_pts_90khz: None },
+        });
+    }
+    let facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        recs,
+        false,
+    );
+    assert_eq!(infer_observed_xds_ad_bus(&facts.programs[&3]), Some(XdsAdBusMode::SilentVanc));
+
+    // Verify an UpstreamAbsent transmitter profile permits syndicated SilentVanc even under a
+    // confirmed PopOn rated prior (exercising the exact `compare_profile_drift` allowance).
+    let mut cat = arch_a_catalog();
+    cat.multiplexes[0].programs[0].pmt_advisory = Some(PmtAdvisoryExpectation::Absent);
+    cat.multiplexes[0].programs[0].xds_ad_bus = Some(XdsAdBusMode::UpstreamAbsent);
+    let rep = evaluate_session(
+        &facts,
+        &rated_non_live_priors(GuideSource::ExternalEpg),
+        Some(&cat),
+        &AuditOptions::default(),
+    );
+    let inv204 = rep.outcomes.iter().find(|o| o.invariant_id == "INV-204").unwrap();
+    assert_eq!(inv204.verdict, Verdict::Pass);
+    assert!(rep.drift.is_empty(), "unexpected DRIFT: {:?}", rep.drift);
+}
+
+#[test]
+fn preserves_dlsv_subratings_xds_metadata_scte35_cc2_text_and_caps_inv303_avails() {
+    let recs = vec![
+        pmt_rec(0, 3, Some("TV-PG")),
+        // Rated TV-PG (D, S, V) before NYE countdown.
+        wire_rec(
+            1,
+            Some(3),
+            Some(VIDEO_PID),
+            Some(10 * 90_000),
+            WireEvent::XdsPacket(XdsPacket {
+                class: 0x01,
+                packet_type: 0x05,
+                checksum_valid: true,
+                decoded: XdsDecoded::UsTvRating {
+                    rating: "TV-PG".to_string(),
+                    suggestive_dialogue: true,
+                    coarse_language: false,
+                    sexual_content: true,
+                    violence: true,
+                },
+                raw: vec![],
+            }),
+        ),
+        // 11m 13s (673s) unrated live ball-drop segment (> 300s -> excluded from local_avails, preserved separately).
+        xds_rating_rec(2, 3, 100 * 90_000, "None"),
+        // Return after midnight as TV-PG (D, V) -> S dropped (1 subrating shift).
+        wire_rec(
+            3,
+            Some(3),
+            Some(VIDEO_PID),
+            Some(773 * 90_000),
+            WireEvent::XdsPacket(XdsPacket {
+                class: 0x01,
+                packet_type: 0x05,
+                checksum_valid: true,
+                decoded: XdsDecoded::UsTvRating {
+                    rating: "TV-PG".to_string(),
+                    suggestive_dialogue: true,
+                    coarse_language: false,
+                    sexual_content: false,
+                    violence: true,
+                },
+                raw: vec![],
+            }),
+        ),
+        // Normal 60s local avail (within [15s, 300s] -> counted in local_avails), returning to same TV-PG (D, V).
+        xds_rating_rec(4, 3, 900 * 90_000, "None"),
+        wire_rec(
+            5,
+            Some(3),
+            Some(VIDEO_PID),
+            Some(960 * 90_000),
+            WireEvent::XdsPacket(XdsPacket {
+                class: 0x01,
+                packet_type: 0x05,
+                checksum_valid: true,
+                decoded: XdsDecoded::UsTvRating {
+                    rating: "TV-PG".to_string(),
+                    suggestive_dialogue: true,
+                    coarse_language: false,
+                    sexual_content: false,
+                    violence: true,
+                },
+                raw: vec![],
+            }),
+        ),
+        // NetworkName, CallLetters, MpaaRating, SCTE-35, CC2, TextMode.
+        wire_rec(
+            6,
+            Some(3),
+            Some(VIDEO_PID),
+            Some(50 * 90_000),
+            WireEvent::XdsPacket(XdsPacket {
+                class: 0x05,
+                packet_type: 0x01,
+                checksum_valid: true,
+                decoded: XdsDecoded::NetworkName {
+                    name: "CBS".to_string(),
+                },
+                raw: vec![],
+            }),
+        ),
+        wire_rec(
+            7,
+            Some(3),
+            Some(VIDEO_PID),
+            Some(55 * 90_000),
+            WireEvent::XdsPacket(XdsPacket {
+                class: 0x05,
+                packet_type: 0x02,
+                checksum_valid: true,
+                decoded: XdsDecoded::CallLetters {
+                    call_sign: "WXYZ".to_string(),
+                },
+                raw: vec![],
+            }),
+        ),
+        wire_rec(
+            8,
+            Some(3),
+            Some(VIDEO_PID),
+            Some(60 * 90_000),
+            WireEvent::XdsPacket(XdsPacket {
+                class: 0x01,
+                packet_type: 0x05,
+                checksum_valid: true,
+                decoded: XdsDecoded::MpaaRating {
+                    rating: "PG-13".to_string(),
+                },
+                raw: vec![],
+            }),
+        ),
+        wire_rec(
+            9,
+            Some(3),
+            Some(0x0040),
+            Some(900 * 90_000),
+            WireEvent::Scte35Section {
+                info: Scte35Info {
+                    protocol_version: 0,
+                    encrypted_packet: false,
+                    pts_adjustment: 0,
+                    cw_index: 0,
+                    tier: 0x0FFF,
+                    splice_command_type: 0x05,
+                    splice_event_id: Some(77),
+                    out_of_network: Some(true),
+                },
+                raw: RawBytes(vec![]),
+            },
+        ),
+        wire_rec(
+            10,
+            Some(3),
+            Some(VIDEO_PID),
+            Some(65 * 90_000),
+            WireEvent::Cea608Frame(Cea608Frame {
+                ops: vec![
+                    Cea608Op::Mode { channel: Cea608Channel::Cc2, mode: Cea608Mode::PopOn },
+                    Cea608Op::TextMode { channel: Cea608Channel::Cc1 },
+                ],
+                text: String::new(),
+                raw_pairs: vec![],
+                entry_channel: Cea608Channel::Cc2,
+                null_gap_before: false,
+            }),
+        ),
+    ];
+
+    let facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        recs,
+        false,
+    );
+    let rep = evaluate_session(&facts, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default());
+
+    let inv102 = rep.outcomes.iter().find(|o| o.invariant_id == "INV-102").unwrap();
+    assert_eq!(inv102.evidence["xds_subrating_shifts"].as_u64(), Some(1));
+    assert_eq!(inv102.evidence["xds_network_names"].as_array().map(Vec::len), Some(1));
+    assert_eq!(inv102.evidence["xds_call_letters"].as_array().map(Vec::len), Some(1));
+    assert_eq!(inv102.evidence["xds_mpaa_ratings"].as_array().map(Vec::len), Some(1));
+
+    let inv103 = rep.outcomes.iter().find(|o| o.invariant_id == "INV-103").unwrap();
+    assert_eq!(inv103.evidence["scte35_events"].as_array().map(Vec::len), Some(1));
+    assert_eq!(inv103.evidence["c608_cc2_frames"].as_u64(), Some(1));
+    assert_eq!(inv103.evidence["c608_text_mode_frames"].as_u64(), Some(1));
+
+    let inv303 = rep.outcomes.iter().find(|o| o.invariant_id == "INV-303").unwrap();
+    assert_eq!(inv303.evidence["local_avails"].as_u64(), Some(1));
+    assert_eq!(
+        inv303.evidence["unrated_long_spans_gt_300s"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn commercial_shrink_wrapped_708_passes_inv203_and_preserves_extended_beacons() {
+    let mut recs = vec![pmt_rec(0, 3, Some("TV-G"))];
+    let mut seq = 1u64;
+    for i in 0..200u64 {
+        recs.push(wire_rec(
+            seq,
+            Some(3),
+            Some(VIDEO_PID),
+            Some((i + 1) * 90_000),
+            WireEvent::Cea708Packet(Cea708Packet {
+                sequence_number: (i % 4) as u8,
+                services: vec![Cea708ServiceBlock {
+                    service_number: 1,
+                    commands: vec![Cea708Command::DefineWindow(Cea708WindowDef {
+                        window_id: 0,
+                        visible: true,
+                        relative_positioning: false,
+                        anchor_vertical: 60,
+                        anchor_horizontal: 0,
+                        anchor_id: 0,
+                        row_count: 2,
+                        col_count: 32,
+                        window_style: 1,
+                        pen_style: 1,
+                    })],
+                    raw: vec![],
+                }],
+                raw: vec![],
+            }),
+        ));
+        seq += 1;
+    }
+    // 3 shrink-wrapped commercial DefineWindows (col=28, col=35 -> 1.5% < 5%) + Service 28 ad beacon.
+    for (idx, col) in [(0u64, 28u8), (1, 35), (2, 24)] {
+        recs.push(wire_rec(
+            seq,
+            Some(3),
+            Some(VIDEO_PID),
+            Some((210 + idx) * 90_000),
+            WireEvent::Cea708Packet(Cea708Packet {
+                sequence_number: (idx % 4) as u8,
+                services: vec![
+                    Cea708ServiceBlock {
+                        service_number: 1,
+                        commands: vec![Cea708Command::DefineWindow(Cea708WindowDef {
+                            window_id: 0,
+                            visible: true,
+                            relative_positioning: false,
+                            anchor_vertical: 60,
+                            anchor_horizontal: 0,
+                            anchor_id: 0,
+                            row_count: 2,
+                            col_count: col,
+                            window_style: 1,
+                            pen_style: 1,
+                        })],
+                        raw: vec![],
+                    },
+                    Cea708ServiceBlock {
+                        service_number: 28,
+                        commands: vec![Cea708Command::Text { text: "pwABhuYAKT1ssNI".to_string() }],
+                        raw: vec![],
+                    },
+                ],
+                raw: vec![],
+            }),
+        ));
+        seq += 1;
+    }
+
+    let facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        recs,
+        false,
+    );
+    let cat = arch_a_catalog();
+    let rep = evaluate_session(&facts, &empty_priors(GuideSource::PsipOnly), Some(&cat), &AuditOptions::default());
+    let inv203 = rep.outcomes.iter().find(|o| o.invariant_id == "INV-203").unwrap();
+    assert_eq!(inv203.verdict, Verdict::Pass, "shrink-wrapped commercial spots should not violate INV-203: {}", inv203.summary);
+    assert_eq!(inv203.evidence["commercial_shrink_wrapped_dw"].as_u64(), Some(3));
+    assert_eq!(inv203.evidence["extended_service_blocks"]["28"].as_u64(), Some(3));
+    assert!(
+        !rep.drift.iter().any(|d| d.field == "cea708_profile.mode"),
+        "commercial shrink-wrapped spots must not cause cea708_profile.mode DRIFT"
+    );
+}
+
+#[test]
+fn rapid_clw_wipe_train_separated_from_isolated_splice_flushes() {
+    let mut cat = arch_a_catalog();
+    cat.multiplexes[0].programs[0].clw_profile =
+        Some(aircheck_invariants::ClwProfile::MultiServiceSpliceFlush);
+
+    let mut recs = vec![
+        pmt_rec(0, 3, Some("TV-PG")),
+        xds_rating_rec(1, 3, 10 * 90_000, "TV-PG"),
+        xds_rating_rec(2, 3, 300 * 90_000, "None"),
+    ];
+    let mut seq = 10u64;
+    // 10 rapid s1..s6 CLW(0xFF) bursts spaced 0.3s apart mid-act (t=100s..102.7s) -> 1 wipe train!
+    for burst_idx in 0..10u64 {
+        let base_pts = 100 * 90_000 + burst_idx * 27_000; // 0.30s apart
+        for svc in 1..=6u8 {
+            recs.push(wire_rec(
+                seq,
+                Some(3),
+                Some(VIDEO_PID),
+                Some(base_pts + u64::from(svc - 1) * 1_500),
+                WireEvent::Cea708Packet(Cea708Packet {
+                    sequence_number: (seq % 4) as u8,
+                    services: vec![Cea708ServiceBlock {
+                        service_number: svc,
+                        commands: vec![Cea708Command::ClearWindows { mask: 0xFF }],
+                        raw: vec![],
+                    }],
+                    raw: vec![],
+                }),
+            ));
+            seq += 1;
+        }
+    }
+    // 1 isolated burst right on the XDS=None splice edge (t=300s).
+    for svc in 1..=6u8 {
+        recs.push(wire_rec(
+            seq,
+            Some(3),
+            Some(VIDEO_PID),
+            Some(300 * 90_000 + u64::from(svc - 1) * 1_500),
+            WireEvent::Cea708Packet(Cea708Packet {
+                sequence_number: (seq % 4) as u8,
+                services: vec![Cea708ServiceBlock {
+                    service_number: svc,
+                    commands: vec![Cea708Command::ClearWindows { mask: 0xFF }],
+                    raw: vec![],
+                }],
+                raw: vec![],
+            }),
+        ));
+        seq += 1;
+    }
+
+    let facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        recs,
+        false,
+    );
+    assert_eq!(facts.programs[&3].clw_wipe_trains.len(), 1);
+    assert_eq!(facts.programs[&3].clw_wipe_trains[0].burst_count, 10);
+    assert_eq!(facts.programs[&3].multi_service_clw_bursts.len(), 1);
+
+    let rep = evaluate_session(&facts, &empty_priors(GuideSource::PsipOnly), Some(&cat), &AuditOptions::default());
+    let inv305 = rep.outcomes.iter().find(|o| o.invariant_id == "INV-305").unwrap();
+    assert_eq!(inv305.verdict, Verdict::Pass, "rapid wipe train should not trigger false mid-act INV-305 anomaly: {}", inv305.summary);
+    assert_eq!(inv305.evidence["clw_wipe_trains"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn profile_serde_backward_compat_xds_archetype_aliases() {
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "multiplexes": [{
+            "id": "legacy-mux",
+            "match": { "rf_channel": 24 },
+            "programs": [
+                {
+                    "id": "p1",
+                    "match": { "program_number": 3 },
+                    "xds_archetype": "explicit_none",
+                    "cea708_profile": { "mode": "upconverted_32col", "active_services": [1] }
+                },
+                {
+                    "id": "p2",
+                    "match": { "program_number": 4 },
+                    "xds_archetype": "vchip_silence",
+                    "cea708_profile": { "mode": "upconverted32col", "active_services": [1] }
+                },
+                {
+                    "id": "p3",
+                    "match": { "program_number": 5 },
+                    "xds_archetype": "absent",
+                    "cea708_profile": { "mode": "native_42col", "active_services": [1] }
+                },
+                {
+                    "id": "p4",
+                    "match": { "program_number": 6 },
+                    "xds_ad_bus": "silent_vanc",
+                    "cea708_profile": { "mode": "native42col", "active_services": [1] }
+                }
+            ]
+        }]
+    }"#;
+    let parsed: StationProfileSet = serde_json::from_str(legacy_json).expect("legacy profile json");
+    let progs = &parsed.multiplexes[0].programs;
+    assert_eq!(progs[0].xds_ad_bus, Some(XdsAdBusMode::InjectsNone));
+    assert_eq!(progs[1].xds_ad_bus, Some(XdsAdBusMode::SilentVanc));
+    assert_eq!(progs[2].xds_ad_bus, Some(XdsAdBusMode::UpstreamAbsent));
+    assert_eq!(progs[0].cea708_profile.as_ref().unwrap().mode, Cea708Mode::Upconverted32col);
+    assert_eq!(progs[1].cea708_profile.as_ref().unwrap().mode, Cea708Mode::Upconverted32col);
+    assert_eq!(progs[2].cea708_profile.as_ref().unwrap().mode, Cea708Mode::Native42col);
+    assert_eq!(progs[3].cea708_profile.as_ref().unwrap().mode, Cea708Mode::Native42col);
+
+    // Canonical serialization must emit RFC 0002 snake_case with underscore ("upconverted_32col" / "native_42col").
+    let serialized = serde_json::to_string(&parsed).unwrap();
+    assert!(serialized.contains("\"upconverted_32col\""));
+    assert!(serialized.contains("\"native_42col\""));
+}
+
+#[test]
+fn colleague_distillation_blockers_regressions() {
+    // 1. INV-202: clean 5.71s "(dramatic music)" cue sits outside 5.50s pairing window -> Pass as non_reverting_act_ends!
+    let t0 = 900_000u64;
+    let inv202_recs = vec![
+        pmt_rec(0, 3, Some("TV-14")),
+        mode_rec(1, 3, t0, Cea608Mode::PaintOn, "(dramatic music)"),
+        mode_rec(2, 3, t0 + 513_900, Cea608Mode::PopOn, "Next scene"), // 5.71s
+    ];
+    let inv202_facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        inv202_recs,
+        false,
+    );
+    let inv202_rep = evaluate_session(&inv202_facts, &empty_priors(GuideSource::PsipOnly), None, &AuditOptions::default());
+    let o202 = inv202_rep.outcomes.iter().find(|o| o.invariant_id == "INV-202").unwrap();
+    assert_eq!(o202.verdict, Verdict::Pass, "5.71s cue > 5.50s pairing window must Pass: {}", o202.summary);
+    assert_eq!(o202.evidence["non_reverting_act_ends"].as_u64(), Some(1));
+
+    // 2. SchedulePriors: 3,600.2s spillover with agreeing next hour must NOT mask a 09:00-10:00 preemption,
+    //    AND common news/numeric titles ("PBS News Hour" vs "PBS NewsHour", "CBS News" vs "CBS News Overnight",
+    //    "FOX News at 10" vs "FOX 13 News at Ten", "9-1-1" vs "9-1-1: Lone Star") must NOT false-disagree.
+    let mut spill_manifest = base_manifest(1_000_000, Some(SessionEndReason::DurationReached));
+    spill_manifest.started_at_utc_ms = 1_798_700_000_000;
+    spill_manifest.ended_at_utc_ms = Some(1_798_703_600_200); // 3600.2s -> 1s into next hour!
+    let spill_facts = SessionFacts::from_records(
+        spill_manifest,
+        vec![pmt_rec(0, 3, None), mode_rec(1, 3, 0, Cea608Mode::PopOn, "Start"), mode_rec(2, 3, 3600 * 90_000 + 18_000, Cea608Mode::PopOn, "End")],
+        false,
+    );
+    let make_ctx = |src: GuideSource, titles: &[(&str, i64, u32)]| SessionContext {
+        schema_version: CONTEXT_SCHEMA_VERSION,
+        captured_at_utc_ms: 1_798_700_000_000,
+        guide_source: src,
+        provider: None,
+        broadcast_start_utc_s: None,
+        rf_channel: Some(24),
+        channels: vec![ChannelContext {
+            virtual_channel: "4.1".to_string(),
+            program_number: Some(3),
+            airings: titles
+                .iter()
+                .map(|&(t, s, d)| AiringPrior {
+                    title: t.to_string(),
+                    episode_title: None,
+                    description: None,
+                    start_utc_s: s,
+                    duration_s: d,
+                    categories: vec![],
+                    genres: vec![],
+                    tags: vec![],
+                    content_rating: None,
+                    series_id: None,
+                    is_live: false,
+                    is_new: false,
+                })
+                .collect(),
+        }],
+    };
+    let ext_spill = make_ctx(
+        GuideSource::ExternalEpg,
+        &[("Today 3rd Hour", 1_798_700_000, 3600), ("Local Midday", 1_798_703_600, 3600)],
+    );
+    let psip_spill = make_ctx(
+        GuideSource::PsipOnly,
+        &[("NBC Special: 138th Rose Parade", 1_798_700_000, 3600), ("Local Midday", 1_798_703_600, 3600)],
+    );
+    let priors_spill = SchedulePriors::from_parts(Some(ext_spill), psip_spill);
+    assert_eq!(priors_spill.prior_disagreements(&spill_facts).len(), 1);
+
+    for (a, b) in [
+        ("PBS News Hour", "PBS NewsHour"),
+        ("CBS News", "CBS News Overnight"),
+        ("ABC News", "ABC News Live"),
+        ("FOX News at 10", "FOX 13 News at Ten"),
+        ("9-1-1", "9-1-1: Lone Star"),
+        ("20/20", "20/20 Special"),
+    ] {
+        let p = SchedulePriors::from_parts(
+            Some(make_ctx(GuideSource::ExternalEpg, &[(a, 1_798_700_000, 3600)])),
+            make_ctx(GuideSource::PsipOnly, &[(b, 1_798_700_000, 3600)]),
+        );
+        assert!(
+            p.prior_disagreements(&spill_facts).is_empty(),
+            "compatible titles '{a}' vs '{b}' should not trigger PRIOR_DISAGREEMENT"
+        );
+    }
+
+    // 3. TunerTelemetry: 95/100 flicker must NOT false-fire; permanent seq==0 lock-loss fall on a
+    //    dirty (>0.15% TE) session MUST still emit `rf_telemetry_step_drop` DRIFT!
+    let mut flicker_recs = vec![pmt_rec(0, 3, Some("TV-14"))];
+    for (idx, ss) in [100u8, 95, 100, 95, 95, 95, 100, 95].iter().enumerate() {
+        flicker_recs.push(CorpusRecord {
+            session_id: "synth-session".to_string(),
+            seq: 1 + idx as u64,
+            observed_at_utc_ms: Some(1_798_700_000_000 + (idx as i64) * 15_000),
+            byte_offset: 188,
+            stream_time: StreamTime::default(),
+            stt_utc_ms: None,
+            program: None,
+            pid: None,
+            event: CorpusEvent::TunerTelemetry {
+                signal_strength: Some(*ss),
+                signal_quality: Some(85),
+                symbol_quality: Some(100),
+                raw_status: String::new(),
+            },
+        });
+    }
+    let flicker_facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        flicker_recs,
+        false,
+    );
+    assert!(flicker_facts.rf.tuner.step_drops.is_empty(), "95/100 flicker must not trigger step drop");
+
+    let mut lockloss_recs = vec![pmt_rec(0, 3, Some("TV-14"))];
+    let mut seq = 1u64;
+    for i in 0..4i64 {
+        lockloss_recs.push(CorpusRecord {
+            session_id: "synth-session".to_string(),
+            seq,
+            observed_at_utc_ms: Some(1_798_700_000_000 + i * 15_000),
+            byte_offset: 188,
+            stream_time: StreamTime::default(),
+            stt_utc_ms: None,
+            program: None,
+            pid: None,
+            event: CorpusEvent::TunerTelemetry {
+                signal_strength: Some(100),
+                signal_quality: Some(85),
+                symbol_quality: Some(100),
+                raw_status: String::new(),
+            },
+        });
+        seq += 1;
+    }
+    for i in 4..8i64 {
+        lockloss_recs.push(CorpusRecord {
+            session_id: "synth-session".to_string(),
+            seq,
+            observed_at_utc_ms: Some(1_798_700_000_000 + i * 15_000),
+            byte_offset: 188,
+            stream_time: StreamTime::default(),
+            stt_utc_ms: None,
+            program: None,
+            pid: None,
+            event: CorpusEvent::TunerTelemetry {
+                signal_strength: Some(40),
+                signal_quality: Some(0),
+                symbol_quality: Some(0), // total lock loss!
+                raw_status: String::new(),
+            },
+        });
+        seq += 1;
+    }
+    // Inject enough TE to make session dirty (>0.15% on 10_000 packets = 25 TE).
+    for _ in 0..25 {
+        lockloss_recs.push(wire_rec(
+            seq,
+            Some(3),
+            Some(VIDEO_PID),
+            Some(90_000),
+            WireEvent::Discontinuity {
+                kind: DiscontinuityKind::TransportError,
+                expected: None,
+                observed: None,
+                detail: "antenna fell".to_string(),
+            },
+        ));
+        seq += 1;
+    }
+    let lockloss_facts = SessionFacts::from_records(
+        base_manifest(10_000, Some(SessionEndReason::DurationReached)),
+        lockloss_recs,
+        false,
+    );
+    assert_eq!(lockloss_facts.rf.tuner.step_drops.len(), 1);
+    let cat = arch_a_catalog();
+    let lockloss_rep = evaluate_session(
+        &lockloss_facts,
+        &empty_priors(GuideSource::PsipOnly),
+        Some(&cat),
+        &AuditOptions::default(),
+    );
+    assert!(
+        lockloss_rep.drift.iter().any(|d| d.field == "rf_telemetry_step_drop"),
+        "severe antenna fall causing dirty TE% must still surface rf_telemetry_step_drop DRIFT"
+    );
+
+    // 4. Rapid 4 Hz (0.25s-spaced, <= 280ms grouping window) 3-burst CLW(0xFF) wipe train must
+    //    NOT drop burst #2 or trigger a false INV-305 mid-act anomaly.
+    let mut clw_cat = arch_a_catalog();
+    clw_cat.multiplexes[0].programs[0].clw_profile =
+        Some(aircheck_invariants::ClwProfile::MultiServiceSpliceFlush);
+    let mut fast_clw_recs = vec![
+        pmt_rec(0, 3, Some("TV-PG")),
+        xds_rating_rec(1, 3, 10 * 90_000, "TV-PG"),
+        xds_rating_rec(2, 3, 300 * 90_000, "None"),
+    ];
+    let mut cseq = 10u64;
+    for burst_idx in 0..3u64 {
+        let base_pts = 100 * 90_000 + burst_idx * 22_500; // 0.25s = 4 Hz!
+        for svc in 1..=6u8 {
+            fast_clw_recs.push(wire_rec(
+                cseq,
+                Some(3),
+                Some(VIDEO_PID),
+                Some(base_pts + u64::from(svc - 1) * 1_500),
+                WireEvent::Cea708Packet(Cea708Packet {
+                    sequence_number: (cseq % 4) as u8,
+                    services: vec![Cea708ServiceBlock {
+                        service_number: svc,
+                        commands: vec![Cea708Command::ClearWindows { mask: 0xFF }],
+                        raw: vec![],
+                    }],
+                    raw: vec![],
+                }),
+            ));
+            cseq += 1;
+        }
+    }
+    let fast_clw_facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        fast_clw_recs,
+        false,
+    );
+    assert_eq!(fast_clw_facts.programs[&3].clw_wipe_trains.len(), 1);
+    assert_eq!(fast_clw_facts.programs[&3].clw_wipe_trains[0].burst_count, 3);
+    assert!(fast_clw_facts.programs[&3].multi_service_clw_bursts.is_empty());
+    let fast_clw_rep = evaluate_session(
+        &fast_clw_facts,
+        &empty_priors(GuideSource::PsipOnly),
+        Some(&clw_cat),
+        &AuditOptions::default(),
+    );
+    let o305 = fast_clw_rep.outcomes.iter().find(|o| o.invariant_id == "INV-305").unwrap();
+    assert_eq!(o305.verdict, Verdict::Pass);
 }

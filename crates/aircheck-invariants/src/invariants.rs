@@ -8,19 +8,20 @@ use aircheck_corpus::CaptureScope;
 use aircheck_wire::{Cea608Mode, pts_delta_secs};
 use serde_json::json;
 
-use crate::context::{AiringPrior, SessionContext, session_broadcast_window_utc_s};
+use crate::context::{AiringPrior, SchedulePriors, session_broadcast_window_utc_s};
 use crate::facts::{ProgramFacts, SessionFacts};
 use crate::profile::{
-    AfdMode, Cea708Mode, ClwProfile, ResolvedProfiles, StationProfileSet, XdsArchetype,
-    compare_profile_drift, has_sustained_xds_silence, infer_observed_xds_archetype,
+    AfdMode, Cea708Mode, ClwProfile, ResolvedProfiles, StationProfileSet, XdsAdBusMode,
+    compare_profile_drift, has_explicit_none_transition, has_sustained_xds_silence,
+    infer_observed_xds_ad_bus, is_program_level_native_42col,
 };
 use crate::types::{
     AuditOptions, BatchAuditReport, EpistemicTier, InvariantOutcome, QueueProgressItem, RfGate,
     SessionAuditReport, TriageBand, Verdict,
 };
 
-/// Clean 5-network commercial `PaintOn -> PopOn` ceiling verified in `PER 0004` (`INV-202`).
-pub const INV_202_CLEAN_CEILING_SECS: f64 = 3.27;
+/// Clean multi-network commercial `PaintOn -> PopOn` ceiling verified in `PER 0004` / `PER 0005` (`INV-202`).
+pub const INV_202_CLEAN_CEILING_SECS: f64 = 4.50;
 /// Nominal `PaintOn -> PopOn` reversion-pairing window (`INV-202`); longer spans are Act-end cues.
 pub const INV_202_PAIRING_WINDOW_SECS: f64 = 5.50;
 
@@ -34,7 +35,7 @@ pub trait Invariant: Send + Sync {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        context: &SessionContext,
+        priors: &SchedulePriors,
         profiles: &ResolvedProfiles<'_>,
         options: &AuditOptions,
     ) -> Vec<InvariantOutcome>;
@@ -82,10 +83,10 @@ pub fn check_rf_gate(facts: &SessionFacts, gate: RfGate) -> Option<String> {
 pub fn has_live_overrun_contradiction(
     facts: &SessionFacts,
     pf: &ProgramFacts,
-    context: &SessionContext,
+    priors: &SchedulePriors,
     airings: &[&AiringPrior],
 ) -> bool {
-    if !context.guide_source.is_prescheduled_prior() {
+    if !priors.primary_source().is_prescheduled_prior() {
         return false;
     }
     let expected_non_live_rated = airings
@@ -95,14 +96,15 @@ pub fn has_live_overrun_contradiction(
         return false;
     }
 
-    // If a scheduled live/news/sports airing already covers the start of this session window
-    // (e.g., an hourly capture straddling 45m of scheduled local news + 15m of a game show),
-    // initial RollUp and a RollUp -> PopOn boundary handoff are expected scheduled behavior.
+    // If a scheduled live/news/sports airing in EITHER external EPG or on-wire PSIP already covers
+    // the start of this session window (e.g., an hourly capture straddling 45m of scheduled local
+    // news + 15m of a game show), initial RollUp and a RollUp -> PopOn handoff are expected.
+    let all_airings = priors.all_overlapping_airings(facts, pf.program_number);
     let scheduled_live_at_start = if let Some((win_start, win_end)) =
-        session_broadcast_window_utc_s(facts, Some(context))
+        session_broadcast_window_utc_s(facts, Some(priors.primary_context()))
     {
         let win_len = (win_end - win_start).max(1);
-        airings.iter().any(|a| {
+        airings.iter().chain(all_airings.iter()).any(|a| {
             let is_live_genre = a.is_live || a.is_news_genre() || a.is_sports_genre();
             if !is_live_genre {
                 return false;
@@ -114,6 +116,7 @@ pub fn has_live_overrun_contradiction(
     } else {
         airings
             .iter()
+            .chain(all_airings.iter())
             .any(|a| a.is_live || a.is_news_genre() || a.is_sports_genre())
     };
     if scheduled_live_at_start {
@@ -123,7 +126,8 @@ pub fn has_live_overrun_contradiction(
     let has_rated_xds = pf
         .xds_ratings
         .iter()
-        .any(|r| r.rating != "None" && !r.rating.is_empty());
+        .any(|r| r.rating != "None" && !r.rating.is_empty())
+        || !pf.xds_mpaa_ratings.is_empty();
 
     // Positive contradiction B: initial RollUp overrun handing off to PopOn mid-session.
     if pf.c608_rollup_to_popon_handoffs > 0 {
@@ -144,11 +148,11 @@ fn fmt_opt_secs(val: Option<f64>) -> String {
     }
 }
 
-fn fmt_archetype(arch: Option<XdsArchetype>) -> &'static str {
-    match arch {
-        Some(XdsArchetype::ExplicitNone) => "explicit_none",
-        Some(XdsArchetype::VchipSilence) => "vchip_silence",
-        Some(XdsArchetype::Absent) => "absent",
+fn fmt_ad_bus(mode: Option<XdsAdBusMode>) -> &'static str {
+    match mode {
+        Some(XdsAdBusMode::InjectsNone) => "injects_none",
+        Some(XdsAdBusMode::SilentVanc) => "silent_vanc",
+        Some(XdsAdBusMode::UpstreamAbsent) => "upstream_absent",
         None => "none",
     }
 }
@@ -180,7 +184,7 @@ pub fn default_registry() -> Vec<Box<dyn Invariant>> {
         Box::new(Inv201MgtDiscovery),
         Box::new(Inv202PaintOnPopOn),
         Box::new(Inv203Cea708AndAc3Stability),
-        Box::new(Inv204XdsThreeArchetype),
+        Box::new(Inv204XdsVancSpliceModel),
         Box::new(Inv302SyndicatedXdsPrecision),
         Box::new(Inv303TwoHalfAdArchitecture),
         Box::new(Inv304LiveNewsRollUpBreaks),
@@ -209,7 +213,7 @@ impl Invariant for Inv101Cea608Framing {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         _: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -260,31 +264,67 @@ impl Invariant for Inv102PmtVsXdsObservation {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        context: &SessionContext,
+        priors: &SchedulePriors,
         _: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
-        // Purely observational per RFC 0002: records PMT 0x87 vs XDS 0x01:0x05 divergence; never emits Violated.
+        // Purely observational per RFC 0002: preserves PMT 0x87, full XDS provenance (TV + D/L/S/V
+        // sub-ratings, MPAA, NetworkName, CallLetters), and external-vs-PSIP schedule disagreements.
+        let disagreements = priors.prior_disagreements(facts);
         let mut out = Vec::new();
         for (&prog, pf) in &facts.programs {
             let pmt_rated = pf.pmt_advisories.iter().any(|a| !a.is_empty());
             let xds_rated = pf
                 .xds_ratings
                 .iter()
-                .any(|r| r.rating != "None" && !r.rating.is_empty());
-            let airings = context.overlapping_airings(facts, prog);
-            let overrun = has_live_overrun_contradiction(facts, pf, context, &airings);
+                .any(|r| r.rating != "None" && !r.rating.is_empty())
+                || !pf.xds_mpaa_ratings.is_empty();
+            let rated_events: Vec<_> = pf
+                .xds_ratings
+                .iter()
+                .filter(|r| r.rating != "None" && !r.rating.is_empty())
+                .collect();
+            let subrating_shifts = rated_events
+                .windows(2)
+                .filter(|w| {
+                    (
+                        w[0].suggestive_dialogue,
+                        w[0].coarse_language,
+                        w[0].sexual_content,
+                        w[0].violence,
+                    ) != (
+                        w[1].suggestive_dialogue,
+                        w[1].coarse_language,
+                        w[1].sexual_content,
+                        w[1].violence,
+                    )
+                })
+                .count();
+            let airings = priors.overlapping_airings(facts, prog);
+            let overrun = has_live_overrun_contradiction(facts, pf, priors, &airings);
+            let prog_disagreements: Vec<_> = disagreements
+                .iter()
+                .filter(|d| d.program == prog)
+                .collect();
             out.push(outcome(
                 self,
                 Some(prog),
                 Verdict::Pass,
                 format!(
-                    "observational: pmt_rated={pmt_rated}, xds_rated={xds_rated}, live_overrun_signal={overrun}"
+                    "observational: pmt_rated={pmt_rated}, xds_rated={xds_rated}, subrating_shifts={subrating_shifts}, prior_disagreements={}, live_overrun_signal={overrun}",
+                    prog_disagreements.len()
                 ),
                 json!({
                     "pmt_rated": pmt_rated,
                     "xds_rated": xds_rated,
                     "xds_rating_transitions": pf.xds_ratings.len(),
+                    "xds_subrating_shifts": subrating_shifts,
+                    "xds_program_names": &pf.xds_program_names,
+                    "xds_mpaa_ratings": &pf.xds_mpaa_ratings,
+                    "xds_network_names": &pf.xds_network_names,
+                    "xds_call_letters": &pf.xds_call_letters,
+                    "xds_raw_other_count": pf.xds_raw_other_count,
+                    "prior_disagreements": prog_disagreements,
                     "live_overrun_signal": overrun
                 }),
             ));
@@ -307,7 +347,7 @@ impl Invariant for Inv103UncaptionedBreakCoverage {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         _: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -323,15 +363,21 @@ impl Invariant for Inv103UncaptionedBreakCoverage {
                 Some(prog),
                 Verdict::Pass,
                 format!(
-                    "observational: xds_none_transitions={}, uncaptioned_afd_spans={}, multi_clw_bursts={}",
+                    "observational: xds_none_transitions={}, uncaptioned_afd_spans={}, multi_clw_bursts={}, clw_wipe_trains={}, scte35_events={}",
                     pf.xds_ratings.iter().filter(|r| r.rating == "None").count(),
                     uncaptioned_afd,
-                    pf.multi_service_clw_bursts.len()
+                    pf.multi_service_clw_bursts.len(),
+                    pf.clw_wipe_trains.len(),
+                    pf.scte35_events.len()
                 ),
                 json!({
                     "xds_none_count": pf.xds_ratings.iter().filter(|r| r.rating == "None").count(),
                     "uncaptioned_afd_spans": uncaptioned_afd,
-                    "multi_clw_bursts": pf.multi_service_clw_bursts.len()
+                    "multi_clw_bursts": pf.multi_service_clw_bursts.len(),
+                    "clw_wipe_trains": &pf.clw_wipe_trains,
+                    "scte35_events": &pf.scte35_events,
+                    "c608_cc2_frames": pf.c608_cc2_frames,
+                    "c608_text_mode_frames": pf.c608_text_mode_frames
                 }),
             ));
         }
@@ -353,11 +399,12 @@ impl Invariant for Inv104ClockAndParserIntegrity {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         _: &ResolvedProfiles<'_>,
         options: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
         let skew = facts.psip.median_stt_skew_ms();
+        let tuner_rf = (facts.rf.tuner.samples > 0).then_some(&facts.rf.tuner);
         if facts.rf.gop_buffer_overflows > 0 {
             let verdict = if options.allow_legacy_gop_overflow {
                 Verdict::UnverifiedRf
@@ -375,6 +422,7 @@ impl Invariant for Inv104ClockAndParserIntegrity {
                 json!({
                     "gop_buffer_overflows": facts.rf.gop_buffer_overflows,
                     "stt_skew_ms_median": skew,
+                    "tuner_rf": tuner_rf,
                     "legacy_allowed": options.allow_legacy_gop_overflow
                 }),
             )];
@@ -393,7 +441,8 @@ impl Invariant for Inv104ClockAndParserIntegrity {
             json!({
                 "gop_buffer_overflows": 0,
                 "stt_skew_ms_median": skew,
-                "stt_samples": facts.psip.stt_skews_ms.len()
+                "stt_samples": facts.psip.stt_skews_ms.len(),
+                "tuner_rf": tuner_rf
             }),
         )]
     }
@@ -417,7 +466,7 @@ impl Invariant for Inv201MgtDiscovery {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         _: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -484,7 +533,7 @@ impl Invariant for Inv202PaintOnPopOn {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         _: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -540,32 +589,24 @@ impl Invariant for Inv202PaintOnPopOn {
                 match pulse.reversion_secs {
                     None => non_reverting_act_ends += 1,
                     Some(rev) if rev < 0.0 => {
-                        // Negative PTS delta (edit/splice inversion): do not misclassify as >3.27s violation.
+                        // Negative PTS delta (edit/splice inversion): do not misclassify as >4.50s violation.
                         non_popon_transitions += 1;
                     }
-                    Some(rev) if rev > 6.0 => {
+                    Some(rev) if rev > INV_202_PAIRING_WINDOW_SECS => {
                         if !pulse.is_locally_clean() {
                             rf_hit_outliers.push((pulse.start_rel_secs, rev, pulse.local_video_te, pulse.local_video_cg));
                         } else {
                             non_reverting_act_ends += 1;
                         }
                     }
-                    Some(rev) if (0.0..=INV_202_PAIRING_WINDOW_SECS).contains(&rev) => {
+                    Some(rev) => {
+                        // Inside [0.0, INV_202_PAIRING_WINDOW_SECS] (<= 5.50s): enforce 4.50s clean ceiling.
                         if pulse.is_locally_clean() {
                             clean_revs.push(rev);
                             if rev > INV_202_CLEAN_CEILING_SECS {
                                 clean_violations.push((pulse.start_rel_secs, rev, pulse.sample_text.clone()));
                             }
                         } else if rev > INV_202_CLEAN_CEILING_SECS {
-                            rf_hit_outliers.push((pulse.start_rel_secs, rev, pulse.local_video_te, pulse.local_video_cg));
-                        }
-                    }
-                    Some(rev) => {
-                        // In (5.5, 6.0] grey zone: check local RF cleanliness and include in max_rev.
-                        if pulse.is_locally_clean() {
-                            clean_revs.push(rev);
-                            clean_violations.push((pulse.start_rel_secs, rev, pulse.sample_text.clone()));
-                        } else {
                             rf_hit_outliers.push((pulse.start_rel_secs, rev, pulse.local_video_te, pulse.local_video_cg));
                         }
                     }
@@ -654,7 +695,7 @@ impl Invariant for Inv203Cea708AndAc3Stability {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         profiles: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -670,11 +711,23 @@ impl Invariant for Inv203Cea708AndAc3Stability {
 
             let dw32 = *pf.cea708_dw_cols.get(&32).unwrap_or(&0);
             let non_32_dw = pf.cea708_dw_total.saturating_sub(dw32);
+            let non_32_ratio = if pf.cea708_dw_total == 0 {
+                0.0
+            } else {
+                non_32_dw as f64 / pf.cea708_dw_total as f64
+            };
+            let program_level_non32 =
+                is_program_level_native_42col(pf) || (non_32_dw >= 3 && non_32_ratio >= 0.05);
+            let commercial_shrink_wrapped_dw = if non_32_dw > 0 && !program_level_non32 {
+                non_32_dw
+            } else {
+                0
+            };
 
             let mut anomaly_reasons = Vec::new();
-            if non_32_dw > 0 && !baseline_expects_native {
+            if program_level_non32 && !baseline_expects_native {
                 anomaly_reasons.push(format!(
-                    "non-32-col CEA-708 DefineWindow sighted ({non_32_dw}/{} windows; col_histogram={:?}, rel_pos={}, v99={})",
+                    "program-level non-32-col CEA-708 DefineWindow sighted ({non_32_dw}/{} windows; col_histogram={:?}, rel_pos={}, v99={})",
                     pf.cea708_dw_total,
                     pf.cea708_dw_cols,
                     pf.cea708_dw_relative_count,
@@ -700,20 +753,22 @@ impl Invariant for Inv203Cea708AndAc3Stability {
                 Verdict::Violated
             };
             let summary = if anomaly_reasons.is_empty() {
-                format!(
-                    "708 DW32={dw32}/{}, Reset=0, post-lock AC-3 shifts=0",
-                    pf.cea708_dw_total
-                )
+                if commercial_shrink_wrapped_dw > 0 {
+                    format!(
+                        "708 DW32={dw32}/{} (commercial_shrink_wrapped={commercial_shrink_wrapped_dw}), Reset=0, post-lock AC-3 shifts=0",
+                        pf.cea708_dw_total
+                    )
+                } else {
+                    format!(
+                        "708 DW32={dw32}/{}, Reset=0, post-lock AC-3 shifts=0",
+                        pf.cea708_dw_total
+                    )
+                }
             } else {
                 anomaly_reasons.join("; ")
             };
 
-            let extended_services: Vec<u8> = pf
-                .cea708_service_stats
-                .keys()
-                .copied()
-                .filter(|&svc| svc > 6)
-                .collect();
+            let extended_services: Vec<u8> = pf.cea708_extended_services.keys().copied().collect();
 
             out.push(outcome(
                 self,
@@ -723,10 +778,12 @@ impl Invariant for Inv203Cea708AndAc3Stability {
                 json!({
                     "dw_total": pf.cea708_dw_total,
                     "dw_col_histogram": pf.cea708_dw_cols,
+                    "commercial_shrink_wrapped_dw": commercial_shrink_wrapped_dw,
                     "dw_relative_count": pf.cea708_dw_relative_count,
                     "dw_anchor_v_99_count": pf.cea708_dw_anchor_v_99_count,
                     "cea708_reset_count": pf.cea708_reset_count,
                     "extended_services": extended_services,
+                    "extended_service_blocks": &pf.cea708_extended_services,
                     "ac3_post_lock_changes": pf.ac3_post_lock_changes,
                     "ac3_tracks": pf.ac3_initial_by_pid.iter().map(|(pid, h)| json!({
                         "pid": format!("0x{pid:04x}"),
@@ -744,8 +801,8 @@ impl Invariant for Inv203Cea708AndAc3Stability {
     }
 }
 
-struct Inv204XdsThreeArchetype;
-impl Invariant for Inv204XdsThreeArchetype {
+struct Inv204XdsVancSpliceModel;
+impl Invariant for Inv204XdsVancSpliceModel {
     fn id(&self) -> &'static str {
         "INV-204"
     }
@@ -758,7 +815,7 @@ impl Invariant for Inv204XdsThreeArchetype {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        context: &SessionContext,
+        priors: &SchedulePriors,
         profiles: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -767,47 +824,53 @@ impl Invariant for Inv204XdsThreeArchetype {
         }
         let mut out = Vec::new();
         for (&prog, pf) in &facts.programs {
-            let airings = context.overlapping_airings(facts, prog);
+            let airings = priors.overlapping_airings(facts, prog);
             let rated_prior = airings.iter().any(|a| a.is_rated_entertainment());
-            let observed = infer_observed_xds_archetype(pf);
-            let expected_arch = profiles.program(prog).and_then(|p| p.xds_archetype);
+            let observed = infer_observed_xds_ad_bus(pf);
+            let expected_bus = profiles.program(prog).and_then(|p| p.xds_ad_bus);
 
-            if !rated_prior && pf.xds_ratings.is_empty() && pf.xds_silences.is_empty() {
+            if !rated_prior
+                && pf.xds_ratings.is_empty()
+                && pf.xds_mpaa_ratings.is_empty()
+                && pf.xds_silences.is_empty()
+                && pf.xds_resumes.is_empty()
+            {
                 out.push(outcome(
                     self,
                     Some(prog),
                     Verdict::Inapplicable,
                     "no rated airing prior or XDS rating traffic observed",
-                    json!({ "observed_archetype": observed }),
+                    json!({ "observed_ad_bus": observed }),
                 ));
                 continue;
             }
 
-            // Check for live-overrun contradiction when a rated non-live prior expected XDS on A/B stations.
+            // Check for live-overrun contradiction when a rated non-live prior expected XDS on active ad-bus stations.
             let expected_xds_present = matches!(
-                expected_arch,
-                Some(XdsArchetype::ExplicitNone | XdsArchetype::VchipSilence)
+                expected_bus,
+                Some(XdsAdBusMode::InjectsNone | XdsAdBusMode::SilentVanc)
             );
             let has_rated_xds = pf
                 .xds_ratings
                 .iter()
-                .any(|r| r.rating != "None" && !r.rating.is_empty());
+                .any(|r| r.rating != "None" && !r.rating.is_empty())
+                || !pf.xds_mpaa_ratings.is_empty();
 
             if expected_xds_present && rated_prior && !has_rated_xds {
-                if has_live_overrun_contradiction(facts, pf, context, &airings) {
+                if has_live_overrun_contradiction(facts, pf, priors, &airings) {
                     out.push(outcome(
                         self,
                         Some(prog),
                         Verdict::ContextSuspect,
                         format!(
                             "{:?} prior expected rated show, but wire carried RollUp ({:.0}%) with 0 rated XDS (likely live overrun)",
-                            context.guide_source,
+                            priors.primary_source(),
                             pf.rollup_ratio() * 100.0
                         ),
                         json!({
-                            "guide_source": context.guide_source,
-                            "expected_archetype": expected_arch,
-                            "observed_archetype": observed,
+                            "guide_source": priors.primary_source(),
+                            "expected_ad_bus": expected_bus,
+                            "observed_ad_bus": observed,
                             "rollup_ratio": pf.rollup_ratio(),
                             "xds_ratings": pf.xds_ratings.len()
                         }),
@@ -816,25 +879,26 @@ impl Invariant for Inv204XdsThreeArchetype {
                 }
             }
 
-            // Behavioral inconsistency inside a single session: mixing explicit None AND sustained VchipSilence
-            // (a single <=25s show-boundary cadence graze immediately followed by XdsResumed is excluded).
-            let has_none = pf.xds_ratings.iter().any(|r| r.rating == "None");
+            // Behavioral inconsistency inside a single session: mixing explicit rated<->None local
+            // avail injection AND sustained break-level V-Chip silence. Unrated tapes carrying only
+            // `XDS = None` in acts that cut to XDS-free commercials (`SilentVanc`) pass cleanly.
+            let has_explicit_none = has_explicit_none_transition(pf);
             let has_sustained_silence = has_sustained_xds_silence(pf);
-            let verdict = if has_none && has_sustained_silence {
+            let verdict = if has_explicit_none && has_sustained_silence {
                 Verdict::Violated
             } else {
                 Verdict::Pass
             };
-            let exp_str = expected_arch
-                .map(|a| fmt_archetype(Some(a)))
+            let exp_str = expected_bus
+                .map(|m| fmt_ad_bus(Some(m)))
                 .unwrap_or("unprofiled");
             out.push(outcome(
                 self,
                 Some(prog),
                 verdict,
                 format!(
-                    "XDS archetype observed={} (expected={exp_str}, valid_ratings={}, silences={}, resumes={}, invalid_near_rf={}/{})",
-                    fmt_archetype(observed),
+                    "XDS ad-bus observed={} (expected={exp_str}, valid_ratings={}, silences={}, resumes={}, invalid_near_rf={}/{})",
+                    fmt_ad_bus(observed),
                     pf.xds_ratings.len(),
                     pf.xds_silences.len(),
                     pf.xds_resumes.len(),
@@ -842,9 +906,10 @@ impl Invariant for Inv204XdsThreeArchetype {
                     pf.xds_invalid_total
                 ),
                 json!({
-                    "observed_archetype": observed,
-                    "expected_archetype": expected_arch,
+                    "observed_ad_bus": observed,
+                    "expected_ad_bus": expected_bus,
                     "xds_ratings": pf.xds_ratings.len(),
+                    "xds_mpaa_ratings": pf.xds_mpaa_ratings.len(),
                     "xds_silences": pf.xds_silences.len(),
                     "xds_resumes": pf.xds_resumes.len(),
                     "xds_invalid_total": pf.xds_invalid_total,
@@ -874,7 +939,7 @@ impl Invariant for Inv302SyndicatedXdsPrecision {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        context: &SessionContext,
+        priors: &SchedulePriors,
         profiles: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -883,25 +948,25 @@ impl Invariant for Inv302SyndicatedXdsPrecision {
         }
         let mut out = Vec::new();
         for (&prog, pf) in &facts.programs {
-            let airings = context.overlapping_airings(facts, prog);
+            let airings = priors.overlapping_airings(facts, prog);
             let is_synd = airings.iter().any(|a| a.is_syndicated_game_or_quiz())
                 || pf.xds_ratings.iter().any(|r| r.rating == "TV-G");
-            let is_arch_a = profiles
+            let is_injects_none = profiles
                 .program(prog)
-                .and_then(|p| p.xds_archetype)
-                .is_none_or(|a| a == XdsArchetype::ExplicitNone);
+                .and_then(|p| p.xds_ad_bus)
+                .is_none_or(|a| a == XdsAdBusMode::InjectsNone);
 
-            if !is_synd || !is_arch_a {
+            if !is_synd || !is_injects_none {
                 continue;
             }
-            if has_live_overrun_contradiction(facts, pf, context, &airings) {
+            if has_live_overrun_contradiction(facts, pf, priors, &airings) {
                 out.push(outcome(
                     self,
                     Some(prog),
                     Verdict::ContextSuspect,
                     format!(
                         "{:?} prior expected TV-G syndicated show, but wire carried RollUp ({:.0}%) + XDS=None (likely live overrun)",
-                        context.guide_source,
+                        priors.primary_source(),
                         pf.rollup_ratio() * 100.0
                     ),
                     json!({
@@ -968,7 +1033,7 @@ impl Invariant for Inv303TwoHalfAdArchitecture {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        context: &SessionContext,
+        priors: &SchedulePriors,
         profiles: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -977,19 +1042,21 @@ impl Invariant for Inv303TwoHalfAdArchitecture {
         }
         let mut out = Vec::new();
         for (&prog, pf) in &facts.programs {
-            let obs_arch = infer_observed_xds_archetype(pf);
-            let exp_arch = profiles.program(prog).and_then(|p| p.xds_archetype);
-            let is_arch_a =
-                exp_arch == Some(XdsArchetype::ExplicitNone) || obs_arch == Some(XdsArchetype::ExplicitNone);
-            if !is_arch_a {
+            let obs_bus = infer_observed_xds_ad_bus(pf);
+            let exp_bus = profiles.program(prog).and_then(|p| p.xds_ad_bus);
+            let is_injects_none =
+                exp_bus == Some(XdsAdBusMode::InjectsNone) || obs_bus == Some(XdsAdBusMode::InjectsNone);
+            if !is_injects_none {
                 continue;
             }
             let mut local_avails = 0usize;
             let mut linked_to_national_pod = 0usize;
+            let mut unrated_long_spans_gt_300s = Vec::new();
             for i in 0..pf.xds_ratings.len().saturating_sub(1) {
                 let (w0, w1) = (&pf.xds_ratings[i], &pf.xds_ratings[i + 1]);
                 if w0.rating != "None" && w1.rating == "None" {
-                    // Check span >= 15s using exact 33-bit PTS (never fabricate duration at EOF).
+                    // Check span in [15s, 300s] using exact 33-bit PTS (never fabricate duration at EOF;
+                    // >300s unrated live segments such as countdowns are preserved separately).
                     let next_rated = pf.xds_ratings[i + 2..]
                         .iter()
                         .find(|r| r.rating != "None");
@@ -1000,7 +1067,7 @@ impl Invariant for Inv303TwoHalfAdArchitecture {
                                 .map(|end| pts_delta_secs(w1.pts_90khz, end))
                         })
                         .unwrap_or(0.0);
-                    if dur >= 15.0 {
+                    if (15.0..=300.0).contains(&dur) {
                         local_avails += 1;
                         let has_prev_pod = pf.painton_pulses.iter().any(|p| {
                             let lookback = pts_delta_secs(p.start_pts_90khz, w1.pts_90khz);
@@ -1009,6 +1076,8 @@ impl Invariant for Inv303TwoHalfAdArchitecture {
                         if has_prev_pod {
                             linked_to_national_pod += 1;
                         }
+                    } else if dur > 300.0 {
+                        unrated_long_spans_gt_300s.push((w1.rel_secs, dur));
                     }
                 }
             }
@@ -1018,19 +1087,21 @@ impl Invariant for Inv303TwoHalfAdArchitecture {
                 .map(|p| p.name.as_str())
                 .filter(|n| !n.is_empty())
                 .collect();
-            let airings = context.overlapping_airings(facts, prog);
+            let airings = priors.overlapping_airings(facts, prog);
             let genres: Vec<String> = airings.iter().map(|a| a.primary_genre_key()).collect();
             out.push(outcome(
                 self,
                 Some(prog),
                 Verdict::Pass,
                 format!(
-                    "Archetype-A local_avails={local_avails} (linked_to_180s_national_pod={linked_to_national_pod}), program_name_slates={}",
+                    "InjectsNone local_avails={local_avails} (linked_to_180s_national_pod={linked_to_national_pod}), long_unrated_spans_gt_300s={}, program_name_slates={}",
+                    unrated_long_spans_gt_300s.len(),
                     traffic_slates.len()
                 ),
                 json!({
                     "local_avails": local_avails,
                     "linked_to_national_pod": linked_to_national_pod,
+                    "unrated_long_spans_gt_300s": unrated_long_spans_gt_300s,
                     "program_name_slates": traffic_slates.len(),
                     "genres": genres
                 }),
@@ -1054,7 +1125,7 @@ impl Invariant for Inv304LiveNewsRollUpBreaks {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        context: &SessionContext,
+        priors: &SchedulePriors,
         _: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -1063,7 +1134,7 @@ impl Invariant for Inv304LiveNewsRollUpBreaks {
         }
         let mut out = Vec::new();
         for (&prog, pf) in &facts.programs {
-            let airings = context.overlapping_airings(facts, prog);
+            let airings = priors.overlapping_airings(facts, prog);
             let news_prior = airings.iter().any(|a| a.is_news_genre());
             if !news_prior && !pf.has_sustained_rollup() {
                 continue;
@@ -1124,7 +1195,7 @@ impl Invariant for Inv305MultiServiceClwFlush {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         profiles: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -1137,11 +1208,15 @@ impl Invariant for Inv305MultiServiceClwFlush {
                 .program(prog)
                 .and_then(|p| p.clw_profile)
                 == Some(ClwProfile::MultiServiceSpliceFlush);
-            if !expects_multi && pf.multi_service_clw_bursts.is_empty() {
+            if !expects_multi
+                && pf.multi_service_clw_bursts.is_empty()
+                && pf.clw_wipe_trains.is_empty()
+            {
                 continue;
             }
             // On profiled MultiServiceSpliceFlush stations carrying XDS ratings, verify zero
-            // mid-act false positives (bursts during rated XDS != "None" and > 5.0s from all XDS edges).
+            // mid-act false positives on isolated splice-flush bursts (rapid <2s wipe trains are
+            // partitioned and preserved separately in `pf.clw_wipe_trains`).
             let mut mid_act_bursts = Vec::new();
             if !pf.xds_ratings.is_empty() {
                 for b in &pf.multi_service_clw_bursts {
@@ -1169,9 +1244,17 @@ impl Invariant for Inv305MultiServiceClwFlush {
             };
             let summary = if verdict == Verdict::Violated {
                 format!(
-                    "{} mid-act s1..s6 CLW(0xFF) burst(s) outside XDS edges ({} total bursts)",
+                    "{} isolated mid-act s1..s6 CLW(0xFF) burst(s) outside XDS edges ({} isolated bursts, {} wipe_trains)",
                     mid_act_bursts.len(),
-                    pf.multi_service_clw_bursts.len()
+                    pf.multi_service_clw_bursts.len(),
+                    pf.clw_wipe_trains.len()
+                )
+            } else if !pf.clw_wipe_trains.is_empty() {
+                format!(
+                    "isolated s1..s6 CLW(0xFF) bursts={} (mid_act_false_positives={}, wipe_trains={})",
+                    pf.multi_service_clw_bursts.len(),
+                    mid_act_bursts.len(),
+                    pf.clw_wipe_trains.len()
                 )
             } else {
                 format!(
@@ -1188,6 +1271,7 @@ impl Invariant for Inv305MultiServiceClwFlush {
                 summary,
                 json!({
                     "multi_service_bursts": pf.multi_service_clw_bursts.len(),
+                    "clw_wipe_trains": &pf.clw_wipe_trains,
                     "mid_act_false_positives": mid_act_bursts,
                     "per_service_clw_all": pf.clw_all_counts_by_service
                 }),
@@ -1211,7 +1295,7 @@ impl Invariant for Inv306BackToBackSyndication {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         _: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -1258,7 +1342,7 @@ impl Invariant for Inv308AfdLocalInsertToggles {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         profiles: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -1310,7 +1394,7 @@ impl Invariant for Inv309VchipSilenceAndSpanishTrack {
         "INV-309"
     }
     fn tier(&self) -> EpistemicTier {
-        EpistemicTier::Tier3
+        EpistemicTier::Tier2Candidate
     }
     fn rf_gate(&self) -> RfGate {
         RfGate::CLEAN_RF
@@ -1318,7 +1402,7 @@ impl Invariant for Inv309VchipSilenceAndSpanishTrack {
     fn evaluate(
         &self,
         facts: &SessionFacts,
-        _: &SessionContext,
+        _: &SchedulePriors,
         profiles: &ResolvedProfiles<'_>,
         _: &AuditOptions,
     ) -> Vec<InvariantOutcome> {
@@ -1327,15 +1411,15 @@ impl Invariant for Inv309VchipSilenceAndSpanishTrack {
         }
         let mut out = Vec::new();
         for (&prog, pf) in &facts.programs {
-            let is_arch_b = profiles.program(prog).and_then(|p| p.xds_archetype)
-                == Some(XdsArchetype::VchipSilence)
+            let is_silent_vanc = profiles.program(prog).and_then(|p| p.xds_ad_bus)
+                == Some(XdsAdBusMode::SilentVanc)
                 || !pf.xds_silences.is_empty()
                 || !pf.xds_resumes.is_empty();
             let s2 = pf.cea708_service_stats.get(&2);
             let s3 = pf.cea708_service_stats.get(&3);
             let has_spanish_708 = s2.is_some_and(|s| s.total_blocks >= 50);
 
-            if !is_arch_b && !has_spanish_708 {
+            if !is_silent_vanc && !has_spanish_708 {
                 continue;
             }
             out.push(outcome(
@@ -1343,7 +1427,7 @@ impl Invariant for Inv309VchipSilenceAndSpanishTrack {
                 Some(prog),
                 Verdict::Pass,
                 format!(
-                    "XdsSilence={}, XdsResumed={}, 708_s2_gaps_ge_60s={}, 708_s3_gaps_ge_60s={}",
+                    "SilentVanc XdsSilence={}, XdsResumed={}, 708_s2_gaps_ge_60s={}, 708_s3_gaps_ge_60s={}",
                     pf.xds_silences.len(),
                     pf.xds_resumes.len(),
                     s2.map_or(0, |s| s.block_gaps_ge_60s.len()),
@@ -1368,7 +1452,7 @@ impl Invariant for Inv309VchipSilenceAndSpanishTrack {
 /// Evaluates all registered invariants + profile drift on a single session.
 pub fn evaluate_session(
     facts: &SessionFacts,
-    context: &SessionContext,
+    priors: &SchedulePriors,
     catalog: Option<&StationProfileSet>,
     options: &AuditOptions,
 ) -> SessionAuditReport {
@@ -1380,9 +1464,10 @@ pub fn evaluate_session(
     let registry = default_registry();
     let mut outcomes = Vec::new();
     for inv in &registry {
-        outcomes.extend(inv.evaluate(facts, context, &resolved, options));
+        outcomes.extend(inv.evaluate(facts, priors, &resolved, options));
     }
-    let drift = compare_profile_drift(facts, context, catalog, &resolved);
+    let drift = compare_profile_drift(facts, priors, catalog, &resolved);
+    let prior_disagreements = priors.prior_disagreements(facts);
 
     let matched_program_profiles: BTreeMap<u16, String> = resolved
         .programs
@@ -1399,7 +1484,9 @@ pub fn evaluate_session(
         te_rate: facts.rf.te_rate().unwrap_or(0.0),
         gop_buffer_overflows: facts.rf.gop_buffer_overflows,
         session_complete: facts.session_complete,
-        guide_source: context.guide_source,
+        tuner_rf: (facts.rf.tuner.samples > 0).then(|| facts.rf.tuner.clone()),
+        guide_source: priors.primary_source(),
+        prior_disagreements,
         matched_multiplex_profile: resolved.multiplex.map(|m| m.id.clone()),
         matched_program_profiles,
         outcomes,
@@ -1517,7 +1604,7 @@ impl QueueAccumulator {
                 target: Some(5),
                 reached,
                 summary: format!(
-                    "Archetype-A clean local avails on `{station}`: {avails} / 5 (genres={:?}){}",
+                    "InjectsNone clean local avails on `{station}`: {avails} / 5 (genres={:?}){}",
                     genres,
                     if reached { " (gate reached — ready for colleague review)" } else { "" }
                 ),
@@ -1559,7 +1646,7 @@ impl QueueAccumulator {
                 target: Some(4),
                 reached,
                 summary: format!(
-                    "Archetype-B XdsResumed on `{station}`: {resumes} / 4 (708 s2 break silences={s2_gaps}){}",
+                    "SilentVanc XdsResumed on `{station}`: {resumes} / 4 (708 s2 break silences={s2_gaps}){}",
                     if reached { " (gate reached — ready for colleague review)" } else { "" }
                 ),
             });

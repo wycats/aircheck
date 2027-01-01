@@ -31,7 +31,7 @@ pub enum Verdict {
     /// gate (TE% threshold, local video-PID TE/CG burst, `GopBufferOverflow > 0`,
     /// incomplete/crashed session, or truncated `events.jsonl.zst` tail).
     UnverifiedRf,
-    /// Session genre, capture scope, or station archetype lies outside the
+    /// Session genre, capture scope, or station ad-bus mode lies outside the
     /// invariant's documented scope.
     Inapplicable,
 }
@@ -163,6 +163,10 @@ pub struct SessionAuditReport {
     pub matched_multiplex_profile: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub matched_program_profiles: BTreeMap<u16, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuner_rf: Option<crate::facts::TunerRfStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_disagreements: Vec<crate::context::PriorDisagreement>,
     pub outcomes: Vec<InvariantOutcome>,
     pub drift: Vec<DriftFinding>,
 }
@@ -182,6 +186,7 @@ impl SessionAuditReport {
 
     pub fn has_exceptions_or_diagnostics(&self) -> bool {
         !self.drift.is_empty()
+            || !self.prior_disagreements.is_empty()
             || self.outcomes.iter().any(|o| o.triage_band().is_some())
     }
 }

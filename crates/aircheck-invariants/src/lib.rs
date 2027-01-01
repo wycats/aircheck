@@ -20,10 +20,13 @@ use std::time::{Duration, SystemTime};
 use aircheck_corpus::{SessionManifest, read_manifest, read_records_tolerant};
 
 pub use context::{
-    AiringPrior, CONTEXT_SCHEMA_VERSION, ChannelContext, GuideSource, SessionContext,
-    synthesize_psip_context,
+    AiringPrior, CONTEXT_SCHEMA_VERSION, ChannelContext, GuideSource, PriorDisagreement,
+    SchedulePriors, SessionContext, synthesize_psip_context,
 };
-pub use facts::{ProgramFacts, RfHealthFacts, SessionFacts, SessionFactsAccumulator};
+pub use facts::{
+    ClwWipeTrain, ProgramFacts, RfHealthFacts, Scte35Fact, SessionFacts, SessionFactsAccumulator,
+    TunerRfStats, TunerStepDrop, XdsTextEvent,
+};
 pub use invariants::{
     INV_202_CLEAN_CEILING_SECS, INV_202_PAIRING_WINDOW_SECS, Invariant, default_registry,
     evaluate_batch, evaluate_session,
@@ -31,8 +34,10 @@ pub use invariants::{
 pub use profile::{
     Ac3TrackExpectation, AfdMode, Cea708Mode, Cea708Profile, ClwProfile, MgtGuidePidExpectation,
     MultiplexMatch, MultiplexProfile, PROFILE_SCHEMA_VERSION, PmtAdvisoryExpectation, ProgramMatch,
-    ProgramProfile, RangeI64, ResolvedProfiles, StationProfileSet, XdsArchetype,
-    compare_profile_drift, has_sustained_xds_silence, merge_candidate_profile, resolve_profiles,
+    ProgramProfile, RangeI64, ResolvedProfiles, StationProfileSet, XdsAdBusMode, XdsArchetype,
+    compare_profile_drift, has_explicit_none_transition, has_rated_to_none_transition,
+    has_sustained_xds_silence, infer_observed_xds_ad_bus, infer_observed_xds_archetype,
+    is_program_level_native_42col, merge_candidate_profile, resolve_profiles,
     synthesize_candidate_profile,
 };
 pub use report::{compute_exit_code, render_json, render_markdown};
@@ -58,13 +63,15 @@ pub fn load_profiles(path: impl AsRef<Path>) -> io::Result<StationProfileSet> {
     Ok(set)
 }
 
-/// Loads sibling `<session-dir>/context.json` if present, otherwise synthesizes a `PsipOnly` context.
-pub fn load_or_synthesize_context(
+/// Loads sibling `<session-dir>/context.json` if present AND always synthesizes the on-wire
+/// `PsipOnly` context alongside it so external EPG feeds never shadow on-wire PSIP `EIT`/`ETT`.
+pub fn load_schedule_priors(
     session_dir: impl AsRef<Path>,
     facts: &SessionFacts,
-) -> io::Result<SessionContext> {
+) -> io::Result<SchedulePriors> {
+    let psip = synthesize_psip_context(facts);
     let ctx_path = session_dir.as_ref().join("context.json");
-    if ctx_path.exists() {
+    let external = if ctx_path.exists() {
         let raw = fs::read_to_string(&ctx_path)?;
         let ctx: SessionContext = serde_json::from_str(&raw).map_err(|e| {
             io::Error::new(
@@ -83,10 +90,20 @@ pub fn load_or_synthesize_context(
                 ),
             ));
         }
-        Ok(ctx)
+        Some(ctx)
     } else {
-        Ok(synthesize_psip_context(facts))
-    }
+        None
+    };
+    Ok(SchedulePriors::from_parts(external, psip))
+}
+
+/// Loads sibling `<session-dir>/context.json` if present, otherwise synthesizes a `PsipOnly` context.
+pub fn load_or_synthesize_context(
+    session_dir: impl AsRef<Path>,
+    facts: &SessionFacts,
+) -> io::Result<SessionContext> {
+    let priors = load_schedule_priors(session_dir, facts)?;
+    Ok(priors.external.unwrap_or(priors.psip))
 }
 
 /// Returns `true` when `dir` is an actively streaming live session (no `end_reason` yet and
@@ -191,11 +208,11 @@ pub fn audit_session_dir(
     let manifest = read_manifest(dir)?;
     let (records, truncated) = read_records_tolerant(dir)?;
     let facts = SessionFacts::from_records(manifest, records, truncated);
-    let context = load_or_synthesize_context(dir, &facts)?;
-    let report = evaluate_session(&facts, &context, catalog, options);
+    let priors = load_schedule_priors(dir, &facts)?;
+    let report = evaluate_session(&facts, &priors, catalog, options);
 
     let candidate = if report.matched_multiplex_profile.is_none() {
-        synthesize_candidate_profile(&facts, &context)
+        synthesize_candidate_profile(&facts, &priors)
     } else {
         // Also emit a candidate stub if a matched multiplex carries clean unprofiled programs.
         let has_unprofiled_prog = facts
@@ -203,7 +220,7 @@ pub fn audit_session_dir(
             .keys()
             .any(|p| !report.matched_program_profiles.contains_key(p));
         if has_unprofiled_prog {
-            synthesize_candidate_profile(&facts, &context).map(|mut mp| {
+            synthesize_candidate_profile(&facts, &priors).map(|mut mp| {
                 mp.programs.retain(|pp| {
                     pp.matcher
                         .program_number

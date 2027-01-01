@@ -59,9 +59,17 @@ pub fn render_markdown(report: &BatchAuditReport, options: &AuditOptions) -> Str
                 .rf_channel
                 .map(|r| format!("rf={r}"))
                 .unwrap_or_else(|| "rf=none".to_string());
+            let telem_str = s
+                .tuner_rf
+                .as_ref()
+                .and_then(|t| match (t.ss_median, t.snq_median) {
+                    (Some(ss), Some(snq)) => Some(format!(", SS={ss}, SNQ={snq}")),
+                    _ => None,
+                })
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "\n### `{}` ({label}, {rf_str}, pkts={}, TE={:.4}%, source={:?})",
+                "\n### `{}` ({label}, {rf_str}, pkts={}, TE={:.4}%{telem_str}, source={:?})",
                 s.session_id,
                 s.packets_seen,
                 s.te_rate * 100.0,
@@ -101,6 +109,19 @@ pub fn render_markdown(report: &BatchAuditReport, options: &AuditOptions) -> Str
                 "- **{tag}** `{}` ({subject_label}): {}",
                 o.invariant_id, o.summary
             );
+        }
+
+        for pd in &s.prior_disagreements {
+            if !emitted_any_bullet && options.only_exceptions {
+                out.push('\n');
+            }
+            emitted_any_bullet = true;
+            let subj = s
+                .matched_program_profiles
+                .get(&pd.program)
+                .map(|id| format!("`{id}`"))
+                .unwrap_or_else(|| format!("`{label}` prog {}", pd.program));
+            let _ = writeln!(out, "- **PRIOR_DISAGREEMENT** ({subj}): {}", pd.summary);
         }
 
         for d in &s.drift {

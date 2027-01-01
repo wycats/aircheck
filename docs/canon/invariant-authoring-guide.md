@@ -4,6 +4,15 @@ How empirical broadcast observations become durable architectural truth in [`doc
 
 ---
 
+## Core Design Axiom
+
+> **Axiom — Preserve Independent Signals and Surface Disagreement**
+> Every wire, RF, and schedule signal originates at a distinct point in the broadcast plant (cloud EPG vendor, local PSIP generator, master-control SDI switcher, upstream network or syndicator VANC, RF demodulator). Keep every observed signal and its provenance intact from parsing through analysis, represent independent upstream and local mechanisms separately, and treat disagreement between independent signals as a first-class finding.
+
+Apply this axiom whenever designing parsers, `SessionFacts` extractors, schedule-prior loaders, or invariant predicates: preserve independent signal sources alongside their provenance (e.g., keeping external EPG and on-wire `PSIP EIT` side by side in `SchedulePriors`, retaining `TunerTelemetry`, `D/L/S/V` sub-ratings, auxiliary XDS text fields, and `SCTE-35` sections), and document any deliberate storage-level deduplication boundary explicitly.
+
+---
+
 ## 1. Document Boundaries
 
 | Directory | Tense & Role | What Belongs Here |
@@ -55,7 +64,7 @@ Give a separate reviewer (a fresh subagent or human colleague without the drafti
 2. **Clock & Quantization Audit:** Verify every sub-second timing or "same-burst" claim against MPEG-2 `pts_90khz` (not GOP-flush-quantized `observed_at_utc_ms`, not coarse byte-offset probes, and not uncalibrated `PSIP STT`).
 3. **Full-Corpus, Denominator & Recall Audit:** Never extrapolate from the first 5 matching samples. Audit the *entire* population of hits (checking whether a supposed preamble holds on 10% vs. 90% of hits), audit **denominators and lookback windows** (verifying that non-break spans like full local newscasts aren't mixed into break denominators, and that lookback windows aren't too narrow to see adjacent national pods), measure **recall** across uncaptioned and alternative-mode segments (e.g., `PopOn`-only national ads in `RollUp` news), and inspect sibling subchannels (SD diginets, classic-TV subchannels, paid programming) for counterexamples.
 4. **Alternative-Mechanism Audit:** Challenge causal attribution. Ask whether a local master-control caption inserter (station-specific) or a broader physical rule (e.g., zero-preroll drama Act returns) explains the evidence better than attributing it to one vendor or treating it as commercial-exclusive.
-5. **Independence Audit:** Verify whether two apparently separate signals are genuinely independent or derived from the same source (e.g., a 1-frame-delayed real-time 608→708 up-converter mirroring 608 commands into 708).
+5. **Independence & Signal-Preservation Audit:** Verify whether two apparently separate signals are genuinely independent or derived from the same source (e.g., a 1-frame-delayed real-time 608→708 up-converter mirroring 608 commands into 708), and check that the analysis pipeline has not silently discarded or shadowed an independent signal (such as letting an external EPG sidecar hide on-wire `PSIP EIT` or collapsing distinct upstream and local VANC sources into one static label).
 
 ### Step 3 — Resolve Every Objection Empirically
 Do not argue away a colleague's critique in prose. Run the exact corpus trace, raw-byte check, or cross-tower comparison needed to settle it:

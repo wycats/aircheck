@@ -8,7 +8,7 @@ use aircheck_wire::pts_delta_secs;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::context::{GuideSource, SessionContext};
+use crate::context::{GuideSource, SchedulePriors};
 use crate::facts::{ProgramFacts, SessionFacts};
 use crate::types::DriftFinding;
 
@@ -154,17 +154,30 @@ pub enum PmtAdvisoryExpectation {
     ProgramDependent,
 }
 
-/// Three-archetype `XDS 0x01:0x05` primetime rating architecture (`INV-204`).
+/// Local master-control ad-insertion bus Field-2 `XDS 0x01:0x05` VANC behavior (`INV-204`).
+///
+/// Reflects the physical two-source SDI switcher model: upstream program feeds independently carry
+/// or omit V-Chip XDS in their VANC, while the local ad-insertion bus either actively injects
+/// `XDS = None`, leaves Field-2 XDS absent (`SilentVanc` -> `XdsSilence`/`XdsResumed`), or
+/// runs on a feed whose primary upstream network normally omits V-Chip (`UpstreamAbsent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum XdsArchetype {
-    /// Archetype A (ABC, FOX): rated across national pods, explicit `None` on local avails.
-    ExplicitNone,
-    /// Archetype B (NBC): never emits `None`; halts `0x01:0x05` at national pod entry.
-    VchipSilence,
-    /// Archetype C (CBS, ION): zero valid `0x01:0x05` packets even in clean rated primetime.
-    Absent,
+pub enum XdsAdBusMode {
+    /// Local ad-insertion bus actively injects explicit `XDS = None` during local avails.
+    #[serde(alias = "explicit_none")]
+    InjectsNone,
+    /// Local ad-insertion bus omits Field-2 XDS during breaks, producing `XdsSilence` / `XdsResumed`
+    /// whenever an XDS-bearing upstream show cuts to commercials.
+    #[serde(alias = "vchip_silence")]
+    SilentVanc,
+    /// Upstream network feed normally omits V-Chip `0x01:0x05` (syndicated local tapes on the same
+    /// transmitter may still carry XDS and exhibit `SilentVanc` breaks).
+    #[serde(alias = "absent")]
+    UpstreamAbsent,
 }
+
+/// Backward-compatible type alias for `XdsAdBusMode`.
+pub type XdsArchetype = XdsAdBusMode;
 
 /// Expected `DTG1` Active Format Description behavior on a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,9 +202,10 @@ pub struct Ac3TrackExpectation {
 
 /// Expected `CEA-708` caption geometry profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum Cea708Mode {
+    #[serde(rename = "upconverted_32col", alias = "upconverted32col")]
     Upconverted32col,
+    #[serde(rename = "native_42col", alias = "native42col")]
     Native42col,
 }
 
@@ -219,8 +233,12 @@ pub struct ProgramProfile {
     pub matcher: ProgramMatch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmt_advisory: Option<PmtAdvisoryExpectation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub xds_archetype: Option<XdsArchetype>,
+    #[serde(
+        default,
+        alias = "xds_archetype",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub xds_ad_bus: Option<XdsAdBusMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub afd_mode: Option<AfdMode>,
     #[serde(default)]
@@ -363,11 +381,31 @@ fn format_range(start: u16, end: u16) -> String {
     }
 }
 
-/// Returns `true` when `pf` exhibits sustained in-session break-level `XdsSilence` (Archetype B)
+/// Returns `true` when `pf` exhibits at least one explicit rated (`!= "None"`) -> `"None"`
+/// transition (characteristic of a local ad-insertion bus actively injecting `XDS = None`).
+/// Distinguishes rated->`None` transitions from unrated shows whose acts carry continuous `XDS = None`.
+pub fn has_rated_to_none_transition(pf: &ProgramFacts) -> bool {
+    pf.xds_ratings
+        .windows(2)
+        .any(|w| w[0].rating != "None" && !w[0].rating.is_empty() && w[1].rating == "None")
+}
+
+/// Returns `true` when `pf` exhibits at least one transition between a rated XDS value (`!= "None"`)
+/// and explicit `XDS = None` in either direction (`rated -> None` or `None -> rated`, e.g., when a
+/// capture starts mid-commercial). Remains `false` for unrated shows carrying only `XDS = None`.
+pub fn has_explicit_none_transition(pf: &ProgramFacts) -> bool {
+    pf.xds_ratings.windows(2).any(|w| {
+        let r0 = w[0].rating != "None" && !w[0].rating.is_empty();
+        let r1 = w[1].rating != "None" && !w[1].rating.is_empty();
+        (r0 && w[1].rating == "None") || (w[0].rating == "None" && r1)
+    })
+}
+
+/// Returns `true` when `pf` exhibits sustained in-session break-level `XdsSilence` (`SilentVanc`)
 /// rather than a single grazing show-boundary cadence pause (`<= 25s`) or an implausible
 /// multi-hour PTS-splice discontinuity artifact (`> media_duration + 120s`).
 pub fn has_sustained_xds_silence(pf: &ProgramFacts) -> bool {
-    let has_explicit_none = pf.xds_ratings.iter().any(|r| r.rating == "None");
+    let has_explicit_none = has_explicit_none_transition(pf);
     let max_plausible_secs = if pf.media_duration_secs > 0.0 {
         (pf.media_duration_secs.ceil() as u64).saturating_add(120)
     } else {
@@ -390,49 +428,115 @@ pub fn has_sustained_xds_silence(pf: &ProgramFacts) -> bool {
     if plausible_silences.len() >= 2 {
         return true;
     }
-    // Single unresumed silence on a station with zero explicit `None` traffic still counts as Archetype B
-    // (including pre-`XdsResumed` legacy archives).
+    // Single unresumed silence on a stream without rated<->None local-avail transitions still
+    // counts as `SilentVanc` (including pre-`XdsResumed` legacy archives).
     !has_explicit_none && !plausible_silences.is_empty()
 }
 
-/// Infers a program's observed `XdsArchetype` when rated programming was observed.
-pub fn infer_observed_xds_archetype(pf: &ProgramFacts) -> Option<XdsArchetype> {
+/// Infers a program's observed local ad-bus XDS behavior under the two-layer VANC splice model.
+pub fn infer_observed_xds_ad_bus(pf: &ProgramFacts) -> Option<XdsAdBusMode> {
     let has_rated = pf
         .xds_ratings
         .iter()
-        .any(|r| r.rating != "None" && !r.rating.is_empty());
-    let has_explicit_none = pf.xds_ratings.iter().any(|r| r.rating == "None");
+        .any(|r| r.rating != "None" && !r.rating.is_empty())
+        || !pf.xds_mpaa_ratings.is_empty();
+    let has_explicit_none = has_explicit_none_transition(pf);
     let has_silence = has_sustained_xds_silence(pf);
 
     if has_rated && has_explicit_none && !has_silence {
-        Some(XdsArchetype::ExplicitNone)
-    } else if has_rated && has_silence && !has_explicit_none {
-        Some(XdsArchetype::VchipSilence)
-    } else if !has_rated && !has_explicit_none && !has_silence {
-        Some(XdsArchetype::Absent)
+        Some(XdsAdBusMode::InjectsNone)
+    } else if has_silence && !has_explicit_none {
+        // Covers both rated shows (NBC, CW) and unrated XDS=None-in-acts tapes (CBS ET) cutting to XDS-free ads.
+        Some(XdsAdBusMode::SilentVanc)
+    } else if !has_rated && pf.xds_ratings.is_empty() && !has_silence {
+        Some(XdsAdBusMode::UpstreamAbsent)
     } else {
-        // Rated without observed break transition yet, or contradictory A+B signals.
+        // Rated without observed break transition yet, or contradictory InjectsNone + SilentVanc.
         None
     }
 }
 
-/// Compares a clean session's observed steady-state capabilities against its resolved
+/// Backward-compatible alias for `infer_observed_xds_ad_bus`.
+pub fn infer_observed_xds_archetype(pf: &ProgramFacts) -> Option<XdsAdBusMode> {
+    infer_observed_xds_ad_bus(pf)
+}
+
+/// Returns `true` when `pf` exhibits program-level native wide (`> 32`-col) CEA-708 captions,
+/// rather than isolated shrink-wrapped commercial spots (`col = 18..35`, `< 10%` of windows)
+/// or a single stray `col >= 38` commercial window inside a multi-thousand-window `DW32` session.
+pub fn is_program_level_native_42col(pf: &ProgramFacts) -> bool {
+    if pf.cea708_dw_total == 0 {
+        return false;
+    }
+    let wide_38: usize = pf
+        .cea708_dw_cols
+        .iter()
+        .filter(|&(&c, _)| c >= 38)
+        .map(|(_, &n)| n)
+        .sum();
+    if (wide_38 >= 3 && (wide_38 as f64 / pf.cea708_dw_total as f64) >= 0.02)
+        || (wide_38 > 0 && pf.cea708_dw_total <= 5)
+    {
+        return true;
+    }
+    let gt32: usize = pf
+        .cea708_dw_cols
+        .iter()
+        .filter(|&(&c, _)| c > 32)
+        .map(|(_, &n)| n)
+        .sum();
+    gt32 >= 3 && (gt32 as f64 / pf.cea708_dw_total as f64) >= 0.10
+}
+
+/// Compares a session's observed steady-state capabilities against its resolved
 /// `StationProfile` baselines. Emits zero findings when `catalog` is `None`.
+///
+/// Physical `rf_telemetry_step_drop` findings are emitted prior to the `is_clean_rf` gate so a
+/// severe antenna displacement that degrades `TE%` past `0.15%` still surfaces its exact drop tick.
 pub fn compare_profile_drift(
     facts: &SessionFacts,
-    context: &SessionContext,
+    priors: &SchedulePriors,
     catalog: Option<&StationProfileSet>,
     resolved: &ResolvedProfiles<'_>,
 ) -> Vec<DriftFinding> {
     if catalog.is_none() {
         return Vec::new();
     }
-    // Only emit drift on clean, complete sessions so RF bursts don't create phantom drift.
-    if !facts.is_clean_rf(0.0015, true, true) {
-        return Vec::new();
-    }
 
     let mut findings = Vec::new();
+
+    // 0. Physical RF telemetry sustained step-drop detection (e.g. antenna falling off wall).
+    //    Runs before `is_clean_rf` so severe drops that cause TE > 0.15% are never silenced.
+    for drop in &facts.rf.tuner.step_drops {
+        let profile_id = resolved
+            .multiplex
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| facts.manifest.source_label.clone());
+        findings.push(DriftFinding {
+            profile_id,
+            field: "rf_telemetry_step_drop".to_string(),
+            program: None,
+            expected: json!({ "ss_before": drop.ss_before, "snq_before": drop.snq_before }),
+            observed: json!({
+                "observed_at_utc_ms": drop.observed_at_utc_ms,
+                "ss_after": drop.ss_after,
+                "snq_after": drop.snq_after
+            }),
+            summary: format!(
+                "sustained RF telemetry drop at utc_ms={}: SS {}->{}, SNQ {}->{}",
+                drop.observed_at_utc_ms,
+                drop.ss_before,
+                drop.ss_after,
+                drop.snq_before,
+                drop.snq_after
+            ),
+        });
+    }
+
+    // Only emit steady-state capability drift on clean, complete sessions so RF bursts don't create phantom drift.
+    if !facts.is_clean_rf(0.0015, true, true) {
+        return findings;
+    }
 
     let Some(mux) = resolved.multiplex else {
         // Unprofiled multiplex when `--profiles` IS supplied and RF is clean.
@@ -516,18 +620,19 @@ pub fn compare_profile_drift(
     }
 
     // 3. Per-program capability drift.
+    let disagreements = priors.prior_disagreements(facts);
     for (&prog_num, pf) in &facts.programs {
         let Some(pp) = resolved.program(prog_num) else {
             continue;
         };
+        let prog_disagreed = disagreements.iter().any(|d| d.program == prog_num);
+        let airings = priors.overlapping_airings(facts, prog_num);
 
         // PMT 0x87 advisory expectation.
         if let Some(exp_pmt) = pp.pmt_advisory {
             let ever_present = pf.pmt_advisories.iter().any(|a| !a.is_empty());
-            let rated_expected = context
-                .overlapping_airings(facts, prog_num)
-                .iter()
-                .any(|a| a.is_rated_entertainment());
+            let rated_expected = !prog_disagreed
+                && airings.iter().any(|a| a.is_rated_entertainment());
             match exp_pmt {
                 PmtAdvisoryExpectation::Absent if ever_present => {
                     findings.push(DriftFinding {
@@ -545,7 +650,7 @@ pub fn compare_profile_drift(
                     if !ever_present
                         && rated_expected
                         && (pf.has_sustained_popon()
-                            || context.guide_source == GuideSource::ManualCurated) =>
+                            || priors.primary_source() == GuideSource::ManualCurated) =>
                 {
                     findings.push(DriftFinding {
                         profile_id: pp.id.clone(),
@@ -627,11 +732,11 @@ pub fn compare_profile_drift(
             }
         }
 
-        // CEA-708 mode drift (32-col upconverted vs native 42-col).
+        // CEA-708 mode drift (program-level 32-col upconverted vs native 42-col, excluding isolated
+        // shrink-wrapped commercial spots < 10% of windows with col <= 37).
         if let Some(exp_708) = &pp.cea708_profile {
             if pf.cea708_dw_total > 0 {
-                let obs_native_42 = pf.cea708_dw_cols.keys().any(|&c| c > 32);
-                let obs_mode = if obs_native_42 {
+                let obs_mode = if is_program_level_native_42col(pf) {
                     Cea708Mode::Native42col
                 } else {
                     Cea708Mode::Upconverted32col
@@ -652,52 +757,56 @@ pub fn compare_profile_drift(
             }
         }
 
-        // XDS archetype drift on confirmed PopOn (or ManualCurated) rated programming
-        // (never when pre-scheduled RollUp live overrun is active!).
-        if let Some(exp_arch) = pp.xds_archetype {
-            let rated_expected = context
-                .overlapping_airings(facts, prog_num)
-                .iter()
-                .any(|a| a.is_rated_entertainment() && !a.is_live);
+        // Local ad-bus XDS VANC drift on confirmed PopOn (or ManualCurated) rated programming.
+        // Under the two-layer VANC model, `UpstreamAbsent` characterizes the primary network feed
+        // and permits syndicated tapes on the same transmitter to carry XDS + `SilentVanc`.
+        if let Some(exp_bus) = pp.xds_ad_bus {
+            let rated_expected = !prog_disagreed
+                && airings
+                    .iter()
+                    .any(|a| a.is_rated_entertainment() && !a.is_live);
             let confirmed_regime =
-                pf.has_sustained_popon() || context.guide_source == GuideSource::ManualCurated;
+                pf.has_sustained_popon() || priors.primary_source() == GuideSource::ManualCurated;
             if rated_expected && confirmed_regime {
                 let has_rated = pf
                     .xds_ratings
                     .iter()
-                    .any(|r| r.rating != "None" && !r.rating.is_empty());
+                    .any(|r| r.rating != "None" && !r.rating.is_empty())
+                    || !pf.xds_mpaa_ratings.is_empty();
                 let has_explicit_none = pf.xds_ratings.iter().any(|r| r.rating == "None");
                 if matches!(
-                    exp_arch,
-                    XdsArchetype::ExplicitNone | XdsArchetype::VchipSilence
+                    exp_bus,
+                    XdsAdBusMode::InjectsNone | XdsAdBusMode::SilentVanc
                 ) && !has_rated
                 {
                     let obs_label = if has_explicit_none {
                         "none_only"
                     } else {
-                        "absent"
+                        "upstream_absent"
                     };
                     findings.push(DriftFinding {
                         profile_id: pp.id.clone(),
-                        field: "xds_archetype".to_string(),
+                        field: "xds_ad_bus".to_string(),
                         program: Some(prog_num),
-                        expected: json!(exp_arch),
+                        expected: json!(exp_bus),
                         observed: json!(obs_label),
                         summary: format!(
-                            "program {prog_num} emitted 0 rated XDS packets (observed {obs_label}, baseline expected {exp_arch:?}) during confirmed rated programming"
+                            "program {prog_num} emitted 0 rated XDS packets (observed {obs_label}, baseline expected {exp_bus:?}) during confirmed rated programming"
                         ),
                     });
-                } else if let Some(obs_arch) = infer_observed_xds_archetype(pf) {
-                    if obs_arch != exp_arch {
+                } else if let Some(obs_bus) = infer_observed_xds_ad_bus(pf) {
+                    let allowed_syndicated_silent_vanc = exp_bus == XdsAdBusMode::UpstreamAbsent
+                        && obs_bus == XdsAdBusMode::SilentVanc;
+                    if obs_bus != exp_bus && !allowed_syndicated_silent_vanc {
                         findings.push(DriftFinding {
                             profile_id: pp.id.clone(),
-                            field: "xds_archetype".to_string(),
+                            field: "xds_ad_bus".to_string(),
                             program: Some(prog_num),
-                            expected: json!(exp_arch),
-                            observed: json!(obs_arch),
+                            expected: json!(exp_bus),
+                            observed: json!(obs_bus),
                             summary: format!(
-                                "program {prog_num} XDS archetype shifted from {:?} to {:?} during confirmed rated programming",
-                                exp_arch, obs_arch
+                                "program {prog_num} local ad-bus XDS mode shifted from {:?} to {:?} during confirmed rated programming",
+                                exp_bus, obs_bus
                             ),
                         });
                     }
@@ -720,7 +829,7 @@ pub fn compare_profile_drift(
                                 .map(|end| pts_delta_secs(b.pts_90khz, end))
                         })
                         .unwrap_or(0.0);
-                    dur >= 15.0
+                    (15.0..=300.0).contains(&dur)
                 } else {
                     false
                 }
@@ -765,7 +874,7 @@ pub fn compare_profile_drift(
 /// clean, complete sessions with `>= 300s` of observed `pts_90khz` media duration.
 pub fn synthesize_candidate_profile(
     facts: &SessionFacts,
-    context: &SessionContext,
+    priors: &SchedulePriors,
 ) -> Option<MultiplexProfile> {
     if !facts.is_clean_rf(0.0015, true, true) {
         return None;
@@ -815,12 +924,16 @@ pub fn synthesize_candidate_profile(
             None
         };
 
-        let rated_airing = context
-            .overlapping_airings(facts, prog_num)
+        let rated_airing = priors
+            .all_overlapping_airings(facts, prog_num)
             .iter()
             .any(|a| a.is_rated_entertainment());
-        let xds_archetype = if rated_airing || !pf.xds_ratings.is_empty() {
-            infer_observed_xds_archetype(pf)
+        let xds_ad_bus = if rated_airing
+            || !pf.xds_ratings.is_empty()
+            || !pf.xds_silences.is_empty()
+            || !pf.xds_resumes.is_empty()
+        {
+            infer_observed_xds_ad_bus(pf)
         } else {
             None
         };
@@ -854,7 +967,7 @@ pub fn synthesize_candidate_profile(
             .collect();
 
         let cea708_profile = if pf.cea708_dw_total > 0 {
-            let mode = if pf.cea708_dw_cols.keys().any(|&c| c > 32) {
+            let mode = if is_program_level_native_42col(pf) {
                 Cea708Mode::Native42col
             } else {
                 Cea708Mode::Upconverted32col
@@ -890,7 +1003,7 @@ pub fn synthesize_candidate_profile(
                 short_name: None,
             },
             pmt_advisory,
-            xds_archetype,
+            xds_ad_bus,
             afd_mode,
             ac3_tracks,
             cea708_profile,
@@ -962,13 +1075,14 @@ pub fn merge_candidate_profile(existing: &mut MultiplexProfile, incoming: Multip
         {
             ep.pmt_advisory = inc_prog.pmt_advisory;
         }
-        // Prefer an observed rated archetype (ExplicitNone / VchipSilence) over None/Absent.
-        if matches!(
-            inc_prog.xds_archetype,
-            Some(XdsArchetype::ExplicitNone | XdsArchetype::VchipSilence)
-        ) || ep.xds_archetype.is_none()
+        // Fill missing `xds_ad_bus`, or upgrade `UpstreamAbsent` -> `InjectsNone` if active
+        // local `None` injection is observed; never let a syndicated `SilentVanc` session clobber
+        // an established `InjectsNone` or `UpstreamAbsent` baseline.
+        if ep.xds_ad_bus.is_none()
+            || (ep.xds_ad_bus == Some(XdsAdBusMode::UpstreamAbsent)
+                && inc_prog.xds_ad_bus == Some(XdsAdBusMode::InjectsNone))
         {
-            ep.xds_archetype = inc_prog.xds_archetype;
+            ep.xds_ad_bus = inc_prog.xds_ad_bus;
         }
         // Upgrade Absent -> Locked -> LocalInsertToggles across sessions.
         if matches!(inc_prog.afd_mode, Some(AfdMode::LocalInsertToggles { .. }))

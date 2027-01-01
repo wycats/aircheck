@@ -18,6 +18,40 @@ use aircheck_wire::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Sustained RF telemetry step-drop (e.g. physical antenna fall or sudden path blockage)
+/// detected by comparing adjacent 4-sample rolling medians of `TunerTelemetry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunerStepDrop {
+    pub observed_at_utc_ms: i64,
+    pub ss_before: u8,
+    pub ss_after: u8,
+    pub snq_before: u8,
+    pub snq_after: u8,
+}
+
+/// Summary of `CorpusEvent::TunerTelemetry` (`ss`, `snq`, `seq`) over a capture session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunerRfStats {
+    pub samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss_min: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss_median: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss_max: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snq_min: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snq_median: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snq_max: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_min: Option<u8>,
+    pub zero_seq_samples: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_drops: Vec<TunerStepDrop>,
+}
+
 /// Session-wide RF health and discontinuity metrics.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RfHealthFacts {
@@ -29,6 +63,9 @@ pub struct RfHealthFacts {
     pub gop_buffer_overflows: u64,
     pub cea708_sequence_gaps: u64,
     pub cea708_truncated_packets: u64,
+    /// Summarized demodulator telemetry (`ss`, `snq`, `seq`, and sustained step drops).
+    #[serde(default)]
+    pub tuner: TunerRfStats,
     /// Per-PID sorted `pts_90khz` timestamps of `TransportError` discontinuities.
     #[serde(skip)]
     pub te_pts_by_pid: HashMap<u16, Vec<u64>>,
@@ -126,12 +163,20 @@ impl PaintOnPulse {
     }
 }
 
-/// One valid `XDS 0x01:0x05` US TV rating transition.
+/// One valid `XDS 0x01:0x05` US TV rating transition (including D/L/S/V content descriptors).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XdsRatingEvent {
     pub pts_90khz: u64,
     pub rel_secs: f64,
     pub rating: String,
+    #[serde(default)]
+    pub suggestive_dialogue: bool,
+    #[serde(default)]
+    pub coarse_language: bool,
+    #[serde(default)]
+    pub sexual_content: bool,
+    #[serde(default)]
+    pub violence: bool,
     pub local_video_te: usize,
     pub local_video_cg: usize,
 }
@@ -142,6 +187,39 @@ pub struct XdsProgramNameEvent {
     pub pts_90khz: u64,
     pub rel_secs: f64,
     pub name: String,
+}
+
+/// One valid XDS text/identifier transition (`MpaaRating`, `NetworkName`, `CallLetters`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XdsTextEvent {
+    pub pts_90khz: u64,
+    pub rel_secs: f64,
+    pub value: String,
+}
+
+/// One observed `SCTE-35` splice info section (`WireEvent::Scte35Section`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Scte35Fact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pts_90khz: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_secs: Option<f64>,
+    pub splice_command_type: u8,
+    pub command_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splice_event_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_network: Option<bool>,
+}
+
+/// One rapid-fire (`< 2.0s` spacing, `>= 3` bursts) `s1..s6 CLW(0xFF)` screen-wipe train
+/// (e.g., delayed-live music/special caption clears) kept separate from isolated local splice-flushes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClwWipeTrain {
+    pub start_pts_90khz: u64,
+    pub start_rel_secs: f64,
+    pub end_rel_secs: f64,
+    pub burst_count: usize,
 }
 
 /// One `XdsSilence` or `XdsResumed` liveness event.
@@ -224,8 +302,10 @@ pub struct ProgramFacts {
     pub afd_events: Vec<AfdTransition>,
     pub afd_toggle_spans: Vec<AfdToggleSpan>,
 
-    // EIA-608 CC1 framing & modes
+    // EIA-608 CC1/CC2 framing & modes
     pub c608_frames_total: usize,
+    pub c608_cc2_frames: usize,
+    pub c608_text_mode_frames: usize,
     pub c608_control_leak_count: usize,
     pub c608_mode_counts: BTreeMap<String, usize>,
     pub c608_rollup_frames: usize,
@@ -248,17 +328,29 @@ pub struct ProgramFacts {
     pub cea708_reset_count: usize,
     pub clw_all_counts_by_service: BTreeMap<u8, usize>,
     pub dlw_all_counts_by_service: BTreeMap<u8, usize>,
+    /// Isolated synchronized `s1..s6 CLW(0xFF)` local splice-flushes (excluding rapid `<2s` wipe trains).
     pub multi_service_clw_bursts: Vec<ClwBurst>,
+    /// Rapid `<2.0s` (`>= 3` burst) `s1..s6 CLW(0xFF)` screen-wipe trains preserved separately.
+    pub clw_wipe_trains: Vec<ClwWipeTrain>,
     pub cea708_service_stats: BTreeMap<u8, ServiceSilenceStats>,
+    /// Block counts for CEA-708 extended services (`service_number > 6`, e.g. ad-verification beacons).
+    pub cea708_extended_services: BTreeMap<u8, usize>,
 
-    // XDS
+    // XDS (all decoded Field-2 packet classes preserved)
     pub xds_ratings: Vec<XdsRatingEvent>,
+    pub xds_mpaa_ratings: Vec<XdsTextEvent>,
     pub xds_program_names: Vec<XdsProgramNameEvent>,
+    pub xds_network_names: Vec<XdsTextEvent>,
+    pub xds_call_letters: Vec<XdsTextEvent>,
+    pub xds_raw_other_count: usize,
     pub xds_silences: Vec<XdsLivenessEvent>,
     pub xds_resumes: Vec<XdsLivenessEvent>,
     pub xds_valid_total: usize,
     pub xds_invalid_total: usize,
     pub xds_invalid_near_rf_burst: usize,
+
+    // SCTE-35 splice sections (preserved whenever observed on wire)
+    pub scte35_events: Vec<Scte35Fact>,
 }
 
 impl ProgramFacts {
@@ -384,6 +476,14 @@ struct PendingPaintOn {
     is_sync_dot_wake: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RawTunerSample {
+    observed_at_utc_ms: i64,
+    ss: Option<u8>,
+    snq: Option<u8>,
+    seq: Option<u8>,
+}
+
 /// Incremental `push_record` accumulator powering both offline `SessionFacts::from_records`
 /// and future streaming reuse in `RFC 0003`.
 pub struct SessionFactsAccumulator {
@@ -392,6 +492,7 @@ pub struct SessionFactsAccumulator {
     observed_session_ended: bool,
     session_ended_packets: Option<u64>,
     rf: RfHealthFacts,
+    tuner_samples: Vec<RawTunerSample>,
     psip: PsipMultiplexFacts,
     programs: BTreeMap<u16, ProgramAccState>,
     program_by_pid: HashMap<u16, u16>,
@@ -409,6 +510,7 @@ impl SessionFactsAccumulator {
             observed_session_ended: false,
             session_ended_packets: None,
             rf,
+            tuner_samples: Vec::new(),
             psip: PsipMultiplexFacts::default(),
             programs: BTreeMap::new(),
             program_by_pid: HashMap::new(),
@@ -436,7 +538,23 @@ impl SessionFactsAccumulator {
         }
 
         match &rec.event {
-            CorpusEvent::SessionStarted { .. } | CorpusEvent::TunerTelemetry { .. } => {}
+            CorpusEvent::SessionStarted { .. } => {}
+            CorpusEvent::TunerTelemetry {
+                signal_strength,
+                signal_quality,
+                symbol_quality,
+                ..
+            } => {
+                let ts_ms = rec
+                    .observed_at_utc_ms
+                    .unwrap_or(self.manifest.started_at_utc_ms);
+                self.tuner_samples.push(RawTunerSample {
+                    observed_at_utc_ms: ts_ms,
+                    ss: *signal_strength,
+                    snq: *signal_quality,
+                    seq: *symbol_quality,
+                });
+            }
             CorpusEvent::SessionEnded { packets_seen, .. } => {
                 self.observed_session_ended = true;
                 self.session_ended_packets = Some(*packets_seen);
@@ -671,13 +789,30 @@ impl SessionFactsAccumulator {
                 let base = *st.facts.first_pts_90khz.get_or_insert(p);
                 let rel = pts_delta_secs(base, p);
                 match &pkt.decoded {
-                    XdsDecoded::UsTvRating { rating, .. } => {
+                    XdsDecoded::UsTvRating {
+                        rating,
+                        suggestive_dialogue,
+                        coarse_language,
+                        sexual_content,
+                        violence,
+                    } => {
                         st.facts.xds_ratings.push(XdsRatingEvent {
                             pts_90khz: p,
                             rel_secs: rel,
                             rating: rating.clone(),
+                            suggestive_dialogue: *suggestive_dialogue,
+                            coarse_language: *coarse_language,
+                            sexual_content: *sexual_content,
+                            violence: *violence,
                             local_video_te: 0,
                             local_video_cg: 0,
+                        });
+                    }
+                    XdsDecoded::MpaaRating { rating } => {
+                        st.facts.xds_mpaa_ratings.push(XdsTextEvent {
+                            pts_90khz: p,
+                            rel_secs: rel,
+                            value: rating.clone(),
                         });
                     }
                     XdsDecoded::ProgramName { name } => {
@@ -687,7 +822,23 @@ impl SessionFactsAccumulator {
                             name: name.clone(),
                         });
                     }
-                    _ => {}
+                    XdsDecoded::NetworkName { name } => {
+                        st.facts.xds_network_names.push(XdsTextEvent {
+                            pts_90khz: p,
+                            rel_secs: rel,
+                            value: name.clone(),
+                        });
+                    }
+                    XdsDecoded::CallLetters { call_sign } => {
+                        st.facts.xds_call_letters.push(XdsTextEvent {
+                            pts_90khz: p,
+                            rel_secs: rel,
+                            value: call_sign.clone(),
+                        });
+                    }
+                    XdsDecoded::Raw => {
+                        st.facts.xds_raw_other_count += 1;
+                    }
                 }
             }
             WireEvent::Cea608Frame(frame) => {
@@ -713,6 +864,28 @@ impl SessionFactsAccumulator {
                     if !frame.text.trim().is_empty() {
                         st.facts.caption_text_pts.push(p);
                     }
+                }
+
+                if frame.ops.iter().any(|op| match op {
+                    Cea608Op::Mode { channel, .. }
+                    | Cea608Op::Text { channel, .. }
+                    | Cea608Op::EraseDisplayedMemory { channel }
+                    | Cea608Op::EraseNonDisplayedMemory { channel }
+                    | Cea608Op::EndOfCaption { channel }
+                    | Cea608Op::CarriageReturn { channel }
+                    | Cea608Op::Backspace { channel }
+                    | Cea608Op::TabOffset { channel, .. }
+                    | Cea608Op::TextMode { channel } => *channel == Cea608Channel::Cc2,
+                    Cea608Op::Pac(pac) => pac.channel == Cea608Channel::Cc2,
+                }) {
+                    st.facts.c608_cc2_frames += 1;
+                }
+                if frame
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Cea608Op::TextMode { .. }))
+                {
+                    st.facts.c608_text_mode_frames += 1;
                 }
 
                 // Process ops in exact wire order so same-frame `[EDM, PaintOn]` does not blind
@@ -899,13 +1072,16 @@ impl SessionFactsAccumulator {
 
                 for sv in &pkt.services {
                     let svc = sv.service_number;
+                    if svc > 6 {
+                        *st.facts.cea708_extended_services.entry(svc).or_default() += 1;
+                    }
                     let stats = st.facts.cea708_service_stats.entry(svc).or_default();
                     stats.total_blocks += 1;
 
                     let mut has_non_ws_text = false;
                     for cmd in &sv.commands {
                         match cmd {
-                            Cea708Command::DefineWindow(w) => {
+                            Cea708Command::DefineWindow(w) if (1..=6).contains(&svc) => {
                                 st.facts.cea708_dw_total += 1;
                                 *st.facts.cea708_dw_cols.entry(w.col_count).or_default() += 1;
                                 if w.relative_positioning {
@@ -923,8 +1099,13 @@ impl SessionFactsAccumulator {
                                 if let Some(p) = pts {
                                     // Group s1..s6 CLW(0xFF) within 280ms into one burst (INV-305;
                                     // covers 6 consecutive 1080i frames = 166.8ms + cadence jitter).
+                                    // Flush early if `svc` already appeared in the current burst so
+                                    // rapid >= 3.6 Hz (<= 280ms) wipe trains never drop bursts.
                                     let flush_prev = st.pending_clw_burst.as_ref().is_some_and(
-                                        |(b_pts, _)| pts_delta_secs(*b_pts, p).abs() > 0.28,
+                                        |(b_pts, svcs)| {
+                                            pts_delta_secs(*b_pts, p).abs() > 0.28
+                                                || svcs.contains(&svc)
+                                        },
                                     );
                                     if flush_prev {
                                         if let Some((b_pts, svcs)) = st.pending_clw_burst.take() {
@@ -981,7 +1162,29 @@ impl SessionFactsAccumulator {
                     }
                 }
             }
-            WireEvent::Scte35Section { .. } => {}
+            WireEvent::Scte35Section { info, .. } => {
+                let Some(prog) = rec.program else { return };
+                let st = self.program_state(prog);
+                let pts = rec.stream_time.pts_90khz;
+                let rel = pts.and_then(|p| st.facts.first_pts_90khz.map(|b| pts_delta_secs(b, p)));
+                let command_name = match info.splice_command_type {
+                    0x00 => "splice_null",
+                    0x04 => "splice_schedule",
+                    0x05 => "splice_insert",
+                    0x06 => "time_signal",
+                    0x07 => "bandwidth_reservation",
+                    0xFF => "private_command",
+                    _ => "unknown",
+                };
+                st.facts.scte35_events.push(Scte35Fact {
+                    pts_90khz: pts,
+                    rel_secs: rel,
+                    splice_command_type: info.splice_command_type,
+                    command_name: command_name.to_string(),
+                    splice_event_id: info.splice_event_id,
+                    out_of_network: info.out_of_network,
+                });
+            }
         }
     }
 
@@ -989,6 +1192,7 @@ impl SessionFactsAccumulator {
     /// honest session completeness (`!truncated_input && (end_reason.is_some() || SessionEnded)`).
     pub fn finish(self, truncated_input: bool) -> SessionFacts {
         let mut rf = self.rf;
+        rf.tuner = summarize_tuner_telemetry(&self.tuner_samples);
         if let Some(p) = self.session_ended_packets {
             if p > 0 {
                 rf.packets_seen = p;
@@ -1034,6 +1238,36 @@ impl SessionFactsAccumulator {
                         rel_secs: pts_delta_secs(base, b_pts),
                         services: svcs.into_iter().collect(),
                     });
+                }
+            }
+
+            // Partition synchronized s1..s6 CLW(0xFF) bursts into isolated local splice-flushes
+            // vs. rapid `< 2.0s` (`>= 3` bursts) screen-wipe trains (e.g. delayed-live music specials).
+            let raw_bursts = std::mem::take(&mut st.facts.multi_service_clw_bursts);
+            let mut groups: Vec<Vec<ClwBurst>> = Vec::new();
+            for b in raw_bursts {
+                let joins_prev = groups.last().and_then(|g| g.last()).is_some_and(|prev| {
+                    let dt = pts_delta_secs(prev.pts_90khz, b.pts_90khz);
+                    (0.0..2.0).contains(&dt)
+                });
+                if joins_prev {
+                    groups.last_mut().unwrap().push(b);
+                } else {
+                    groups.push(vec![b]);
+                }
+            }
+            for g in groups {
+                if g.len() >= 3 {
+                    let first = &g[0];
+                    let last = g.last().unwrap();
+                    st.facts.clw_wipe_trains.push(ClwWipeTrain {
+                        start_pts_90khz: first.pts_90khz,
+                        start_rel_secs: first.rel_secs,
+                        end_rel_secs: last.rel_secs,
+                        burst_count: g.len(),
+                    });
+                } else {
+                    st.facts.multi_service_clw_bursts.extend(g);
                 }
             }
 
@@ -1110,5 +1344,100 @@ impl SessionFactsAccumulator {
             psip: self.psip,
             programs,
         }
+    }
+}
+
+/// Summarizes `TunerTelemetry` samples and detects sustained physical RF step-drops
+/// (e.g., antenna falling off wall) by comparing adjacent 4-sample rolling medians.
+fn summarize_tuner_telemetry(samples: &[RawTunerSample]) -> TunerRfStats {
+    if samples.is_empty() {
+        return TunerRfStats::default();
+    }
+    let mut ss_vals: Vec<u8> = samples.iter().filter_map(|s| s.ss).collect();
+    let mut snq_vals: Vec<u8> = samples.iter().filter_map(|s| s.snq).collect();
+    let seq_vals: Vec<u8> = samples.iter().filter_map(|s| s.seq).collect();
+    ss_vals.sort_unstable();
+    snq_vals.sort_unstable();
+
+    let med = |sorted: &[u8]| -> Option<u8> {
+        let n = sorted.len();
+        if n == 0 {
+            None
+        } else if n % 2 == 1 {
+            Some(sorted[n / 2])
+        } else {
+            Some(((u16::from(sorted[n / 2 - 1]) + u16::from(sorted[n / 2])) / 2) as u8)
+        }
+    };
+
+    // Detect sustained step drops: compare true symmetric 4-sample rolling medians immediately
+    // before index `i` and starting at `i`, paired with 2-sample onset confirmation.
+    // Retains `seq == 0` samples so permanent lock-loss falls are caught while single-sample
+    // lock transients are rejected by the 4-sample post median and onset check.
+    let valid: Vec<(i64, u8, u8)> = samples
+        .iter()
+        .filter_map(|s| {
+            let ss = s.ss?;
+            let snq = match (s.snq, s.seq) {
+                (Some(q), _) => q,
+                (None, Some(0)) => 0,
+                (None, _) => return None,
+            };
+            Some((s.observed_at_utc_ms, ss, snq))
+        })
+        .collect();
+
+    let mut step_drops = Vec::new();
+    let w = 4usize;
+    let mut i = w;
+    while i + w <= valid.len() {
+        let mut pre_ss: Vec<u8> = valid[i - w..i].iter().map(|x| x.1).collect();
+        let mut post_ss: Vec<u8> = valid[i..i + w].iter().map(|x| x.1).collect();
+        let mut pre_snq: Vec<u8> = valid[i - w..i].iter().map(|x| x.2).collect();
+        let mut post_snq: Vec<u8> = valid[i..i + w].iter().map(|x| x.2).collect();
+        pre_ss.sort_unstable();
+        post_ss.sort_unstable();
+        pre_snq.sort_unstable();
+        post_snq.sort_unstable();
+        let ss_b = med(&pre_ss).unwrap_or(0);
+        let ss_a = med(&post_ss).unwrap_or(0);
+        let snq_b = med(&pre_snq).unwrap_or(0);
+        let snq_a = med(&post_snq).unwrap_or(0);
+
+        let is_drop = |ss_cur: u8, snq_cur: u8| -> bool {
+            let ds = ss_b.saturating_sub(ss_cur);
+            let dq = snq_b.saturating_sub(snq_cur);
+            ds >= 5 || (dq >= 12 && ds >= 2)
+        };
+        let sustained_drop = is_drop(ss_a, snq_a);
+        // Require BOTH `valid[i]` and `valid[i + 1]` to be dropped so a 1-sample glitch just
+        // ahead of a real drop does not steal the real transition's timestamp.
+        let onset_confirmed = is_drop(valid[i].1, valid[i].2) && is_drop(valid[i + 1].1, valid[i + 1].2);
+        if sustained_drop && onset_confirmed {
+            step_drops.push(TunerStepDrop {
+                observed_at_utc_ms: valid[i].0,
+                ss_before: ss_b,
+                ss_after: ss_a,
+                snq_before: snq_b,
+                snq_after: snq_a,
+            });
+            // Skip past this settled transition window so one physical fall emits one drop.
+            i += w;
+        } else {
+            i += 1;
+        }
+    }
+
+    TunerRfStats {
+        samples: samples.len(),
+        ss_min: ss_vals.first().copied(),
+        ss_median: med(&ss_vals),
+        ss_max: ss_vals.last().copied(),
+        snq_min: snq_vals.first().copied(),
+        snq_median: med(&snq_vals),
+        snq_max: snq_vals.last().copied(),
+        seq_min: seq_vals.iter().copied().min(),
+        zero_seq_samples: seq_vals.iter().filter(|&&v| v == 0).count(),
+        step_drops,
     }
 }
