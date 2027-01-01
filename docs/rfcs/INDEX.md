@@ -6,7 +6,7 @@
 
 - [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) — Metadata Corpus Collector
 
-## Proposal (Stage 1)
+## Accepted (Stage 2)
 
 - [0002-executable-canon.md](0002-executable-canon.md) — Executable Broadcast Canon & Invariant Audit
 

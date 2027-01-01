@@ -4,7 +4,7 @@ Staged design proposals and architecture map for `aircheck`. Everyday present-te
 
 ## Current Epic: Executable Broadcast Canon
 
-- **RFC 0002 (`proposal`):** [0002-executable-canon.md](0002-executable-canon.md) — unify `aircheck`'s living canon into executable, parameterized invariant predicates (`SessionContext` prior sidecars, station capability profiles, shared `proptest` synthetic + real corpus evaluation, and `aircheck audit`) so daily multi-tower captures continuously stress-test and lock in broadcast assumptions.
+- **RFC 0002 (`accepted`):** [0002-executable-canon.md](0002-executable-canon.md) — unify `aircheck`'s living canon into executable, parameterized invariant predicates (`SessionContext` prior sidecars, station capability profiles, shared `proptest` synthetic + real corpus evaluation, and `aircheck audit`) so daily multi-tower captures continuously stress-test and lock in broadcast assumptions.
 
 ## Recently Available
 

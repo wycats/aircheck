@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: accepted
 ---
 
 # RFC: Executable Broadcast Canon & Invariant Audit
@@ -174,8 +174,10 @@ pub enum Verdict {
     Pass,
     /// Preconditions verified, RF gate passed, invariant broken.
     Violated,
-    /// Assertion failed under an unverified external_epg prior that conflicts
-    /// with coarse wire cues (likely overrun, preemption, or stale guide).
+    /// Assertion failed under a pre-scheduled prior (`external_epg` or `psip_only`)
+    /// that conflicts with a positive live-regime wire contradiction (likely overrun,
+    /// preemption, or stale guide). Never emitted under `manual_curated` or when
+    /// `PopOn` captions confirm the expected scripted/syndicated regime.
     ContextSuspect,
     /// Session or local event window failed the invariant's RF/parser cleanliness
     /// gate (TE% threshold, local video-PID TE/CG burst, GopBufferOverflow > 0,
@@ -211,10 +213,10 @@ To keep daily unattended reports actionable and quiet on green days, the audit r
 |---|---|---|---|
 | **Actionable exception** | **`FAIL`** | Any `Tier1` invariant returns `Violated` (for example, `GopBufferOverflow > 0` on anchor-interval builds or non-monotonic stream invariants). | Hard parser regression or physical/wire invariant broken; inspect immediately (exit `2`). |
 | **Actionable exception** | **`ANOMALY`** | Any `Tier2`, `Tier2Candidate`, or profile-scoped `Tier3` invariant returns `Violated` on an RF-clean, context-verified capture (for example, first native 42-col `CEA-708` sighting under `INV-203`, a clean `0-TE` commercial `PaintOn -> PopOn` exceeding `3.27s` under `INV-202`, or a mid-show `DTG1` AFD false positive under `INV-308`). | Genuine broadcast counterexample or newly observed plant behavior; candidate for colleague review and canon refinement (exit `3`). |
-| **Actionable exception** | **`DRIFT`** | `compare_profile_drift` detects steady-state divergence from a matched `StationProfile` baseline (`stt_skew_ms`, `mgt_guide_pids`, `pmt_advisory`, `xds_archetype`, `afd_mode`, `ac3_tracks`, `cea708_profile`, `clw_profile`), or an unseen multiplex when `--profiles` is supplied. | Station configuration changed or a new tower was added; verify and update local `profiles.json` (exit `3`). |
-| **Diagnostic callout** | **`CONTEXT_SUSPECT`** | Any Tier-2/3 invariant returns `Verdict::ContextSuspect`. | External guide prior contradicted coarse wire cues (likely overrun/preemption); non-blocking unless `--strict`. |
-| **Diagnostic callout** | **`UNVERIFIED_RF`** | Session or local event window returned `Verdict::UnverifiedRf`. | RF noise, truncation, or parser overflow disqualified the capture from canon evaluation; non-blocking unless `--strict`. |
-| **Batch rollup** | **`QUEUE_PROGRESS`** | RF-clean sessions contribute verified observations toward open items in Section 5 (Active Falsification Queue) of `broadcast-signal-invariants.md`. | Informational replication progress across the audited batch; never triggers non-zero exit codes. |
+| **Actionable exception** | **`DRIFT`** | `compare_profile_drift` detects steady-state divergence from a matched `StationProfile` baseline (`stt_skew_ms`, `mgt_guide_pids`, `pmt_advisory`, `xds_archetype`, `afd_mode`, `ac3_tracks`, `cea708_profile`, `clw_profile`), or an unseen multiplex when `--profiles` is supplied. | Station configuration changed or a new tower was added; verify and update local `profiles.json` (exit `4`). |
+| **Diagnostic callout** | **`CONTEXT_SUSPECT`** | Any Tier-2/3 invariant returns `Verdict::ContextSuspect`. | Pre-scheduled guide prior (`external_epg` or `psip_only`) contradicted live wire cues (likely overrun/preemption); non-blocking unless `--strict` (exit `4`). |
+| **Diagnostic callout** | **`UNVERIFIED_RF`** | Session or local event window returned `Verdict::UnverifiedRf`. | RF noise, truncation, or parser overflow disqualified the capture from canon evaluation; non-blocking unless `--strict` (exit `4`). |
+| **Batch rollup** | **`QUEUE_PROGRESS`** | RF-clean sessions contribute verified observations toward open items in Section 5 (Active Falsification Queue) of `broadcast-signal-invariants.md`. | Informational replication progress across the audited batch (shown under `--only-exceptions` only once a gate reaches its target threshold); never triggers non-zero exit codes. |
 
 ### `SessionContext` sidecar contract (`context.json`)
 
@@ -259,13 +261,15 @@ pub const CONTEXT_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuideSource {
-    /// Synthesized solely from on-wire PSIP TVCT/EIT/ETT/STT tables.
+    /// Synthesized solely from on-wire PSIP TVCT/EIT/ETT/STT tables; like cloud
+    /// EPG feeds, North American PSIP EIT is statically pre-scheduled and
+    /// therefore shares the `ContextSuspect` overrun guard.
     PsipOnly,
     /// Populated by an external schedule feed (XMLTV, Gracenote, DVR API);
-    /// treated as a fallible prior subject to ContextSuspect downgrades.
+    /// treated as a fallible prior subject to `ContextSuspect` downgrades.
     ExternalEpg,
     /// Human-verified ground truth (e.g., visually spot-checked calibration clip);
-    /// never downgraded to ContextSuspect.
+    /// never downgraded to `ContextSuspect`.
     ManualCurated,
 }
 
@@ -333,13 +337,11 @@ When `<session-dir>/context.json` does not exist, `aircheck-invariants` synthesi
 
 #### `ContextSuspect` downgrade rules
 
-A predicate may downgrade `Violated` to `ContextSuspect` only when all three conditions hold:
+In North American ATSC 1.0, both external EPG feeds and on-air PSIP `EIT` tables are statically exported from traffic schedules rather than wired to the live master-control switcher, so the real epistemic boundary is **pre-scheduled traffic priors (`ExternalEpg` and `PsipOnly`)** versus **verified ground truth (`ManualCurated`)**. A predicate downgrades `Violated` to `ContextSuspect` if and only if all three conditions hold:
 
 1. The invariant is `Tier2`, `Tier2Candidate`, or `Tier3` (never `Tier1` wire/parser invariants).
-2. The failing assertion relied on an airing claim from `GuideSource::ExternalEpg`, never `GuideSource::ManualCurated` (whether `GuideSource::PsipOnly` should receive the same downgrade guard is tracked in `Unresolved Questions`).
-3. `SessionFacts` exhibits a coarse wire contradiction with the prior's expected broadcast regime: for example, an airing marked non-live, rated (`TV-G`/`TV-PG`/`TV-14`), and non-news (`PopOn` expected) instead carries sustained `RollUp` captions (`>= 60%` of active caption frames over a `>= 180s` span) paired with `XDS = None`/absent, or a clean mid-session regime transition (`RollUp + XDS=None` switching simultaneously to `PopOn + XDS=rated`) consistent with an overrun handoff.
-
-The exact thresholds for these contradiction checks remain an explicit pre-Stage-2 tuning item in `Unresolved Questions`.
+2. The failing assertion relied on an airing claim from `GuideSource::ExternalEpg` or `GuideSource::PsipOnly`, never `GuideSource::ManualCurated`.
+3. `SessionFacts` exhibits a **positive live-regime wire contradiction** with the prior's expected broadcast regime: specifically, an airing expected to carry rated scripted or syndicated programming (`PopOn`) instead carries sustained `RollUp` captions (`>= 60%` of active caption frames over a `>= 180s` span) paired with `XDS = None`/absent, or a clean mid-session regime cut (`RollUp + XDS=None` switching simultaneously to `PopOn + XDS=rated`) consistent with an overrun handoff. When `PopOn` captions confirm the expected scripted or syndicated regime (for example, sustained `PopOn` drama dialogue with `0` valid `XDS 0x01:0x05` on a profiled Archetype-A station), the predicate **never** downgrades to `ContextSuspect` — it surfaces cleanly as `ANOMALY` or `DRIFT`.
 
 ### `StationProfile` schema (`profiles.json`) and auto-synthesis
 
@@ -477,7 +479,7 @@ The initial registry in `aircheck-invariants` maps 1:1 to every active entry in 
 | **`INV-201`** | `Tier2` | `<= 0.15% TE` | `Facts` | Verifies dynamic `MGT` discovery of `EIT`/`ETT` PIDs (`>= 30s` dwell before flagging absent `ETT`) and extracts the per-multiplex/program capability fingerprint consumed by `compare_profile_drift`. |
 | **`INV-202`** | `Tier2` | `<= 0.15% TE` + local `0 TE/CG` | `Facts` + `Context` | Evaluates every `CC1 PaintOn` pulse: excludes continuous-`PaintOn` streams, Act-end non-reverting cues (`> 6.0s`), and tagged 5-frame `PaintOn(".") -> EDM` wake pulses; pairs reversions within the `5.5s` window and flags clean `0-TE/0-CG` single-cue commercial reversions exceeding the `3.27s` anomaly ceiling as `Violated` (`ANOMALY`), downgrading locally RF-hit outliers to `UnverifiedRf`. |
 | **`INV-203`** | `Tier2` | `<= 0.15% TE` | `Facts` + `Profiles` | Audits `CEA-708 DefineWindow col_count == 32` (`Violated` / `ANOMALY` on native 42-col sightings unless `ProgramProfile.cea708_profile` expects `native_42col`), `Reset (0x8F) == 0`, and `0` post-lock `AC-3` structural transitions (`acmod`, bitrate, `dialnorm`, `bsmod`). Steady-state `bsmod` changes across sessions are owned by `compare_profile_drift`. |
-| **`INV-204`** | `Tier2` | `<= 0.15% TE` | `Facts` + `Context` + `Profiles` | Classifies observed rated-programming `XDS 0x01:0x05` behavior into Archetype A (`explicit_none`), B (`vchip_silence`), or C (`absent`) and checks behavioral consistency (subject to `ContextSuspect` under `external_epg`; steady-state archetype changes against `ProgramProfile.xds_archetype` are emitted by `compare_profile_drift`). |
+| **`INV-204`** | `Tier2` | `<= 0.15% TE` | `Facts` + `Context` + `Profiles` | Classifies observed rated-programming `XDS 0x01:0x05` behavior into Archetype A (`explicit_none`), B (`vchip_silence`), or C (`absent`) and checks behavioral consistency (subject to `ContextSuspect` under pre-scheduled `external_epg` or `psip_only` priors; steady-state archetype changes against `ProgramProfile.xds_archetype` are emitted by `compare_profile_drift`). |
 | **`INV-302`** | `Tier3` | `<= 0.15% TE` | `Facts` + `Context` + `Profiles` | On Archetype-A syndicated airings, tracks `XDS` break-entry/exit structure, corroborated `< 1s` micro-blinks (paired with `CLW` or following `PaintOn`/`XDS=None`), and uncaptioned promotional islands. |
 | **`INV-303`** | `Tier2Candidate` | `<= 0.15% TE` | `Facts` + `Context` + `Profiles` | On Archetype-A rated primetime/syndicated airings, links local `XDS -> None` avails to preceding `180s` national `PaintOn` pods and local `0x01:0x03 ProgramName` clip slates, tracking production-card restoration lags. |
 | **`INV-304`** | `Tier2Candidate` | `<= 0.15% TE` | `Facts` + `Context` | On live-news airings, tracks `RollUp -> (PopOn | PaintOn)` break starts, mid-pod `RollUp(2)` commercials, uncaptioned break misses, and `RollUp -> PopOn` genre transitions. |
@@ -505,22 +507,23 @@ aircheck audit <PATH>...
     [--profile <ID>]          Optional explicit ProgramProfile ID for single-program offline files
     [--since <DURATION>]      Only audit sessions with started_at_utc_ms within DURATION (e.g. 24h, 7d)
     [--format <md|json>]      Report format (default: md)
-    [--only-exceptions]       Omit all-green sessions from Markdown output (JSON retains summary counts)
+    [--only-exceptions]       Omit all-green sessions and partial QUEUE_PROGRESS (< target) from Markdown output; retain reached queue milestones (JSON always retains full counts)
     [--emit-profiles <FILE>]  Write synthesized candidate profiles for clean unprofiled sessions
     [--allow-legacy-gop-overflow]  Treat GopBufferOverflow in pre-anchor-interval archives as UnverifiedRf instead of INV-104 FAIL
-    [--strict]                Treat ContextSuspect and UnverifiedRf as non-zero exit (code 3)
+    [--strict]                Elevate ContextSuspect and UnverifiedRf diagnostic callouts to exit code 4
 ```
 
 Each `<PATH>` argument may be either a single corpus session directory (containing `session.json`) or a parent directory walked recursively for all `session.json` leaves, sorted chronologically by `started_at_utc_ms`. If a sibling `context.json` sits next to `session.json`, it is loaded automatically; otherwise `SessionContext` is synthesized as `PsipOnly`.
 
-Exit codes are deliberately partitioned so cron jobs, systemd timers, and wrapper scripts can route infrastructure failures separately from broadcast discoveries:
+Exit codes follow strict precedence **`1 > 2 > 3 > 4 > 0`** so lightweight wrappers checking `rc >= 2` catch every broadcast or parser exception while smarter automation can route urgent canon counterexamples (`3`) separately from sticky station-profile upkeep (`4`):
 
 | Exit Code | Meaning |
 |---|---|
 | **`0`** | Clean run: `0` `FAIL`, `0` `ANOMALY`, `0` `DRIFT` (`Pass`, `Inapplicable`, `QUEUE_PROGRESS`, and, unless `--strict` is set, `ContextSuspect` and `UnverifiedRf`). |
 | **`1`** | Runtime, I/O, CLI usage, or malformed `profiles.json` / `context.json` schema error. |
 | **`2`** | One or more **`FAIL`** outcomes (Tier-1 invariant or parser/clock integrity violation). |
-| **`3`** | Zero `FAIL`, but one or more **`ANOMALY`** or **`DRIFT`** findings (or `ContextSuspect` / `UnverifiedRf` under `--strict`). |
+| **`3`** | Zero `FAIL`, but one or more **`ANOMALY`** findings (clean Tier-2, Tier-2-Candidate, or profile-scoped Tier-3 invariant violation challenging the canon). |
+| **`4`** | Zero `FAIL` and zero `ANOMALY`, but one or more **`DRIFT`** findings (station-profile baseline shift or unprofiled multiplex when `--profiles` is supplied) — or, under `--strict`, one or more `CONTEXT_SUSPECT` / `UNVERIFIED_RF` diagnostic callouts. |
 
 ### Boundary with future RFC 0003 (`broadcast-truth-signals`)
 
@@ -570,19 +573,7 @@ In broadcast engineering, `TSDuck` and ETSI TR 101 290 define tiered transport-s
 
 ## Unresolved Questions
 
-### Before Stage 2 (Design Steering)
-
-#### Exact boundary of `ContextSuspect` heuristics
-
-Downgrading a failing `external_epg` assertion from `Violated` to `ContextSuspect` is essential for preventing live sports overruns and breaking-news preemptions from crying wolf, yet an overly broad heuristic could swallow real canon falsifications. Before entering Stage 2, we should settle the exact minimum wire contradiction required to trigger `ContextSuspect` — specifically:
-
-1. Require an explicit broadcast-regime mismatch (such as sustained `RollUp` captions with `XDS = None` during a supposedly non-live rated `PopOn` program, or a clean mid-session regime cut from `RollUp` to `PopOn` + rated `XDS`).
-2. Never downgrade when the wire confirms the expected caption regime (for example, sustained `PopOn` scripted dialogue with `0` valid `XDS 0x01:0x05` on a profiled Archetype-A station must surface as `DRIFT` against `ProgramProfile.xds_archetype`, never `ContextSuspect`).
-3. Decide whether `PsipOnly` priors receive the same `ContextSuspect` guard as `ExternalEpg` (since station `EIT` tables also lag live sports overruns in North America).
-
-#### Exit-code and `--only-exceptions` contract for automation consumers
-
-We should confirm whether exit code `3` should fire on both `ANOMALY` and `DRIFT` by default (so cron/systemd wrappers immediately notice both canon counterexamples and station profile shifts), or whether `DRIFT` should have its own exit code (`4`) or remain exit `0` unless `--strict` is passed. Similarly, confirm whether `--only-exceptions` suppresses `QUEUE_PROGRESS` lines until a replication gate actually reaches its target threshold (for example, `>= 5 / 5`), keeping routine nightly reports completely empty on green days.
+All Stage 1 Design Steering questions (sharing the `ContextSuspect` guard across `ExternalEpg` and `PsipOnly` priors, separating `ANOMALY` [exit `3`] from `DRIFT` [exit `4`] with `--strict` elevating diagnostic callouts to `4`, and milestone-only `QUEUE_PROGRESS` under `--only-exceptions`) are settled in `Reference-Level Explanation` above. The remaining questions belong to Stage 2 implementation and Stage 3 real-use observation.
 
 ### During Stage 2 (Implementation)
 
