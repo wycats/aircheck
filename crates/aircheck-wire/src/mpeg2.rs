@@ -212,9 +212,14 @@ impl Mpeg2VideoScanner {
 
     /// Flushes any remaining buffered picture and held reference anchor at EOF.
     pub fn flush_eof(&mut self, out: &mut Vec<OrderedPicture>) {
+        if self.active_code.is_some() && !self.carry.is_empty() {
+            let remaining = 2048usize.saturating_sub(self.active_buf.len());
+            let take = self.carry.len().min(remaining);
+            self.active_buf.extend_from_slice(&self.carry[..take]);
+        }
+        self.carry.clear();
         self.finish_active_code(out);
         self.flush_anchor(out);
-        self.carry.clear();
     }
 
     /// Resets in-flight buffers after a transport discontinuity.

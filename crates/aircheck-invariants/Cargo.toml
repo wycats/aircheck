@@ -1,0 +1,16 @@
+[package]
+name = "aircheck-invariants"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Executable North American ATSC 1.0 broadcast canon predicates, SessionContext priors, station capability profiles, and audit reporting"
+
+[dependencies]
+aircheck-corpus = { path = "../aircheck-corpus" }
+aircheck-wire = { path = "../aircheck-wire" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

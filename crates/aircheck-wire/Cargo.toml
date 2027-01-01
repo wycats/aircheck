@@ -8,3 +8,6 @@ description = "Sans-I/O ATSC 1.0 MPEG-TS, PSIP, PMT, XDS, EIA-608, CEA-708, AFD,
 
 [dependencies]
 serde = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

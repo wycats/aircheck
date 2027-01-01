@@ -1,3 +1,4 @@
+mod audit;
 mod capture;
 mod common;
 mod ingest;
@@ -8,6 +9,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use crate::audit::AuditFormat;
 use crate::capture::LiveTransport;
 
 #[derive(Parser)]
@@ -153,10 +155,49 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         verbose: bool,
     },
+    /// Audit archived corpus sessions against executable broadcast canon invariants and station profiles.
+    Audit {
+        /// One or more session directories or parent corpus roots to walk recursively.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Optional local StationProfileSet JSON baseline file.
+        #[arg(long)]
+        profiles: Option<PathBuf>,
+        /// Optional explicit ProgramProfile ID binding for offline single-program files.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Only audit sessions whose started_at_utc_ms falls within DURATION (e.g. 24h, 7d, 30m).
+        #[arg(long)]
+        since: Option<String>,
+        /// Output format (md or json).
+        #[arg(long, value_enum, default_value_t = AuditFormat::Md)]
+        format: AuditFormat,
+        /// Omit all-green sessions and partial QUEUE_PROGRESS (< target) from Markdown output.
+        #[arg(long, default_value_t = false)]
+        only_exceptions: bool,
+        /// Write synthesized candidate profiles for clean unprofiled sessions to FILE.
+        #[arg(long)]
+        emit_profiles: Option<PathBuf>,
+        /// Treat GopBufferOverflow in pre-anchor-interval archives as UnverifiedRf instead of INV-104 FAIL.
+        #[arg(long, default_value_t = false)]
+        allow_legacy_gop_overflow: bool,
+        /// Elevate ContextSuspect and UnverifiedRf diagnostic callouts to exit code 4.
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
 }
 
 fn main() {
-    let cli = Cli::parse();
+    // Use try_parse() so CLI usage errors exit with code 1 (preserving RFC 0002 exit 2 for Tier-1 FAIL)
+    // while `--help` and `--version` continue to exit 0.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let is_err = err.use_stderr();
+            let _ = err.print();
+            std::process::exit(if is_err { 1 } else { 0 });
+        }
+    };
     let res = match cli.command {
         Commands::Ingest {
             source,
@@ -164,7 +205,7 @@ fn main() {
             label,
             max_bytes,
             overwrite,
-        } => ingest::run_ingest(source, out, label, max_bytes, overwrite),
+        } => ingest::run_ingest(source, out, label, max_bytes, overwrite).map(|()| 0),
         Commands::Capture {
             tuner,
             rf,
@@ -191,7 +232,8 @@ fn main() {
             auto_resume,
             overwrite,
             out,
-        ),
+        )
+        .map(|()| 0),
         Commands::Survey {
             tuner,
             rf,
@@ -212,24 +254,50 @@ fn main() {
             max_retries,
             overwrite,
             out,
-        ),
-        Commands::Summary { dir } => inspect::run_summary(dir),
+        )
+        .map(|()| 0),
+        Commands::Summary { dir } => inspect::run_summary(dir).map(|()| 0),
         Commands::Replay {
             src,
             out,
             overwrite,
-        } => inspect::run_replay(src, out, overwrite),
-        Commands::Inspect { dir, kind, limit } => inspect::run_inspect(dir, kind, limit),
+        } => inspect::run_replay(src, out, overwrite).map(|()| 0),
+        Commands::Inspect { dir, kind, limit } => inspect::run_inspect(dir, kind, limit).map(|()| 0),
         Commands::Timeline {
             dir,
             from_sec,
             to_sec,
             program,
             verbose,
-        } => inspect::run_timeline(dir, from_sec, to_sec, program, verbose),
+        } => inspect::run_timeline(dir, from_sec, to_sec, program, verbose).map(|()| 0),
+        Commands::Audit {
+            paths,
+            profiles,
+            profile,
+            since,
+            format,
+            only_exceptions,
+            emit_profiles,
+            allow_legacy_gop_overflow,
+            strict,
+        } => audit::run_audit(
+            paths,
+            profiles,
+            profile,
+            since,
+            format,
+            only_exceptions,
+            emit_profiles,
+            allow_legacy_gop_overflow,
+            strict,
+        ),
     };
-    if let Err(err) = res {
-        eprintln!("aircheck error: {err}");
-        std::process::exit(1);
+    match res {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(err) => {
+            eprintln!("aircheck error: {err}");
+            std::process::exit(1);
+        }
     }
 }

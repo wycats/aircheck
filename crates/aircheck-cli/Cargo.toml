@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 aircheck-corpus = { path = "../aircheck-corpus" }
+aircheck-invariants = { path = "../aircheck-invariants" }
 aircheck-tuner = { path = "../aircheck-tuner" }
 aircheck-wire = { path = "../aircheck-wire" }
 clap = { version = "4", features = ["derive"] }

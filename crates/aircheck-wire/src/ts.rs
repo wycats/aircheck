@@ -1034,6 +1034,10 @@ fn strip_pes_header(payload: &[u8]) -> Option<(Option<u64>, &[u8])> {
     if payload.len() < 9 || payload[0] != 0x00 || payload[1] != 0x00 || payload[2] != 0x01 {
         return None;
     }
+    // ISO/IEC 13818-1 Table 2-17: MPEG-2 PES optional header starts with '10' marker bits.
+    if (payload[6] & 0xC0) != 0x80 {
+        return None;
+    }
     let flags2 = payload[7];
     let hdr_len = payload[8] as usize;
     let body_start = 9 + hdr_len;
@@ -1042,12 +1046,23 @@ fn strip_pes_header(payload: &[u8]) -> Option<(Option<u64>, &[u8])> {
     }
     let pts = if (flags2 & 0x80) != 0 && hdr_len >= 5 && payload.len() >= 14 {
         let p = &payload[9..14];
-        let val = (u64::from(p[0] & 0x0E) << 29)
-            | (u64::from(p[1]) << 22)
-            | (u64::from(p[2] & 0xFE) << 14)
-            | (u64::from(p[3]) << 7)
-            | u64::from(p[4] >> 1);
-        Some(val)
+        // Validate ISO/IEC 13818-1 PTS prefix ('0010' for PTS-only, '0011' for PTS+DTS)
+        // and all three marker bits ('1') so corrupted bytes never yield spurious PTS jumps.
+        let expected_prefix = if (flags2 & 0xC0) == 0xC0 { 0x30 } else { 0x20 };
+        let valid_markers = (p[0] & 0xF0) == expected_prefix
+            && (p[0] & 0x01) == 1
+            && (p[2] & 0x01) == 1
+            && (p[4] & 0x01) == 1;
+        if valid_markers {
+            let val = (u64::from(p[0] & 0x0E) << 29)
+                | (u64::from(p[1]) << 22)
+                | (u64::from(p[2] & 0xFE) << 14)
+                | (u64::from(p[3]) << 7)
+                | u64::from(p[4] >> 1);
+            Some(val)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1243,5 +1258,31 @@ mod tests {
             .expect("expected TransportError");
         assert_eq!(tei_rec.program, Some(3));
         assert_eq!(tei_rec.pid, Some(0x0031));
+    }
+
+    #[test]
+    fn strip_pes_header_validates_iso13818_pts_markers() {
+        // Valid PTS-only header encoding PTS = 90_000 (0x0001_5F90):
+        // p[0] = 0x21 (0010_000_1), p[1] = 0x00, p[2] = 0x05 (0000_010_1), p[3] = 0xBF, p[4] = 0x21
+        let valid_pts: [u8; 16] = [
+            0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x05, 0xBF, 0x21,
+            0xAA, 0xBB,
+        ];
+        let (pts, body) = strip_pes_header(&valid_pts).expect("valid PES header");
+        assert_eq!(pts, Some(90_000));
+        assert_eq!(body, &[0xAA, 0xBB]);
+
+        // Corrupted marker bit (p[4] LSB cleared) -> body retained, bogus PTS rejected.
+        let mut bad_marker = valid_pts;
+        bad_marker[13] &= 0xFE;
+        let (pts_bad, body_bad) = strip_pes_header(&bad_marker).expect("PES body preserved");
+        assert_eq!(pts_bad, None);
+        assert_eq!(body_bad, &[0xAA, 0xBB]);
+
+        // Corrupted prefix nibble (0x50 instead of 0x20) -> bogus PTS rejected.
+        let mut bad_prefix = valid_pts;
+        bad_prefix[9] = 0x51;
+        let (pts_bad_pfx, _) = strip_pes_header(&bad_prefix).expect("PES body preserved");
+        assert_eq!(pts_bad_pfx, None);
     }
 }

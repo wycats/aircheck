@@ -483,7 +483,9 @@ impl VchipSilenceTracker {
             }
 
             let dt_ticks = pts_delta_90khz(v.last_vchip_pts, v.latest_video_pts);
-            if dt_ticks >= self.threshold_ticks {
+            // Ignore implausible >2h single-step PTS discontinuities (e.g. studio feed splice).
+            const MAX_PLAUSIBLE_SILENCE_TICKS: i64 = 2 * 3600 * 90_000;
+            if dt_ticks >= self.threshold_ticks && dt_ticks <= MAX_PLAUSIBLE_SILENCE_TICKS {
                 self.silent_since.insert(key, (v.vchip_count, v.last_vchip_pts));
                 let rec = CorpusRecord {
                     session_id: session_id.to_string(),
