@@ -319,7 +319,7 @@ RFC 0001 intentionally stops before MPEG-2 slice decoding. Only after analyzing 
 
 Once RFC 0001 has produced real multi-week corpora, three Stage 0 ideas in this repository are natural next candidates for Stage 1 promotion:
 
-- [Broadcast Truth Signals & Accurate Recording](ideas/broadcast-truth-signals.md) will build a streaming broadcast-state classifier directly on top of `aircheck-wire`'s event stream, fusing PSIP/EPG priors with `XDS`, caption mode and geometry, and AC-3 transitions.
+- [Broadcast Truth Signals & Accurate Recording](0003-broadcast-truth-signals.md) will build a streaming broadcast-state classifier directly on top of `aircheck-wire`'s event stream, fusing PSIP/EPG priors with `XDS`, caption mode and geometry, and AC-3 transitions.
 - [Positioned Caption Pipeline](ideas/positioned-caption-pipeline.md) will replay archived `Cea708Packet` and `Cea608Frame` records to design a lossless positioned subtitle renderer targeting WebVTT, ASS/SSA, and TV player overlays.
 - [DVR & Media-Server Drop-In Adapters](ideas/dvr-drop-in-adapters.md) will explore lightweight integrations with existing household DVRs, including a transparent HDHomeRun proxy that observes the live RF multiplex on the exact physical tuner the primary DVR already holds, eliminating secondary-tuner contention altogether.
 

@@ -2,17 +2,18 @@
 
 Staged design proposals and architecture map for `aircheck`. Everyday present-tense contracts and verified ATSC 1.0 protocol facts live in [`docs/canon/`](../canon/README.md); tactical spikes and PER records live in [`docs/per/`](../per/README.md). See [`INDEX.md`](INDEX.md) for the stage-grouped listing.
 
-## Current Epic: Executable Broadcast Canon
+## Current Epic: Executable Canon Readiness & Broadcast Truth Design
 
-- **RFC 0002 (`accepted`):** [0002-executable-canon.md](0002-executable-canon.md) — unify `aircheck`'s living canon into executable, parameterized invariant predicates (`SessionContext` prior sidecars, station capability profiles, shared `proptest` synthetic + real corpus evaluation, and `aircheck audit`) so daily multi-tower captures continuously stress-test and lock in broadcast assumptions.
+- **RFC 0002 (`accepted → available`):** [0002-executable-canon.md](0002-executable-canon.md) — executable invariant suite, `SchedulePriors`, station capability profiles, and daily `aircheck audit` + webhook alerting running live in production; ready for Stage 3 Readiness Steering (alongside sibling Stage 3 [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) `available → recommended` freeze).
+- **RFC 0003 (`proposal → accepted`):** [0003-broadcast-truth-signals.md](0003-broadcast-truth-signals.md) — pure sans-I/O `aircheck-truth` streaming broadcast-state engine (`TruthEvent` + `TruthTimeline` + honest `CoverageClass`) with thin `.edl` commercial-cut export (`aircheck truth`) and live sports-overrun / preemption watching (`aircheck watch`).
 
 ## Recently Available
 
-- **RFC 0001 (`available`):** [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) — four-crate Rust workspace (`aircheck-wire`, `aircheck-corpus`, `aircheck-tuner`, `aircheck-cli`) running Wave-2 pixel-free ATSC 1.0 capture in production, validated across `176.3M` packets in [`docs/per/0003`](../per/0003-five-tower-multi-network-audit.md) and [`docs/per/0004`](../per/0004-primetime-xds-and-afd-audit.md).
+- **RFC 0001 (`available`):** [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) — four-crate Rust workspace (`aircheck-wire`, `aircheck-corpus`, `aircheck-tuner`, `aircheck-cli`) running Wave-2 pixel-free ATSC 1.0 capture in production, validated across `>375M` packets in [`docs/per/0003`](../per/0003-five-tower-multi-network-audit.md) through [`docs/per/0005`](../per/0005-nye-vanc-splice-and-pbs-audit.md).
 
 ## Next Epic
 
-Once `0002-executable-canon` is running daily drift and Active Queue validation across multi-tower corpora, promote [ideas/broadcast-truth-signals.md](ideas/broadcast-truth-signals.md) to Stage 1 (`0003`) on top of the battle-tested `SessionContext`, station profiles, and signal extractors.
+Once `0003-broadcast-truth-signals` proves out pixel-free commercial cuts and live overrun/preemption detection in daily use, evaluate promoting [ideas/dvr-drop-in-adapters.md](ideas/dvr-drop-in-adapters.md) (enriched XMLTV / transparent tuner proxy) or [ideas/positioned-caption-pipeline.md](ideas/positioned-caption-pipeline.md).
 
 ## Architecture Map
 
@@ -26,7 +27,7 @@ Once `0002-executable-canon` is running daily drift and Active Queue validation 
 
 ### Broadcast Truth & Analysis
 
-- [ideas/broadcast-truth-signals.md](ideas/broadcast-truth-signals.md) — Fusing EPG/PSIP priors with upstream XDS, caption mode/geometry, and audio metadata for Accurate Recording.
+- [0003-broadcast-truth-signals.md](0003-broadcast-truth-signals.md) — Pure sans-I/O broadcast-state engine (`TruthEvent` + `TruthTimeline`), pixel-free commercial-cut export, and live overrun/preemption watching.
 - [ideas/positioned-caption-pipeline.md](ideas/positioned-caption-pipeline.md) — Lossless CEA-708 / EIA-608 caption geometry extraction and positioned subtitle export.
 
 ### DVR Integration

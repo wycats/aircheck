@@ -47,7 +47,7 @@ Rewriting those queries from scratch in throwaway scripts invites the same traps
 
 Third, synthetic testing and real broadcast verification are currently split into two disconnected worlds. Unit tests in `cargo test` exercise isolated parsers inside `aircheck-wire`, while empirical invariants live in Markdown prose and ad-hoc scripts. When a field study tightens an invariant, such as raising the clean five-network `PaintOn -> PopOn` ceiling from `2.17s` to `3.27s` or distinguishing a 5-frame `PaintOn(".") -> EDM` wake pulse from a commercial spot, nothing automatically exercises that exact rule against both synthetic edge cases (a 33-bit `pts_90khz` wraparound mid-pulse, or an RF `TransportError` burst dropping the reverting `PopOn`) and archived real-world broadcasts.
 
-Before `aircheck` builds a live broadcast-truth classifier ([`ideas/broadcast-truth-signals.md`](ideas/broadcast-truth-signals.md)), the canon itself needs to become an executable, continuously tested instrument.
+Before `aircheck` builds a live broadcast-truth classifier ([`0003-broadcast-truth-signals.md`](0003-broadcast-truth-signals.md)), the canon itself needs to become an executable, continuously tested instrument.
 
 ## Guide-Level Explanation
 
@@ -531,7 +531,7 @@ Exit codes follow strict precedence **`1 > 2 > 3 > 4 > 0`** so lightweight wrapp
 
 `0002-executable-canon` is strictly **retrospective and offline**: it evaluates completed corpus sessions to keep `docs/canon/` honest, detect station configuration drift, and accumulate replication evidence. It does not emit real-time break/show state transitions, DVR commercial-cut EDLs, or live recording-extension decisions.
 
-That boundary is designed to be a clean handoff rather than duplicated work. `aircheck-invariants` will expose its pure signal-level primitives (`SchedulePriors`, `SessionContext`, `StationProfile`, `PaintOn` reversion & sync-dot detection, `CEA-708` per-service block-silence measurement, and `XdsAdBusMode` state tracking) as incremental `push_record` accumulators driven by `SessionFacts::from_records` offline, so that future [RFC 0003 (`broadcast-truth-signals`)](ideas/broadcast-truth-signals.md) can drive the exact same tested state trackers over live streams without rewriting them.
+That boundary is designed to be a clean handoff rather than duplicated work. `aircheck-invariants` will expose its pure signal-level primitives (`SchedulePriors`, `SessionContext`, `StationProfile`, `PaintOn` reversion & sync-dot detection, `CEA-708` per-service block-silence measurement, and `XdsAdBusMode` state tracking) as incremental `push_record` accumulators driven by `SessionFacts::from_records` offline, so that [RFC 0003 (`broadcast-truth-signals`)](0003-broadcast-truth-signals.md) can drive the exact same tested state trackers over live streams without rewriting them.
 
 ## Drawbacks
 
@@ -597,7 +597,7 @@ Once `aircheck audit` is running nightly and writing daily `YYYY-MM-DD.{md,json}
 
 Once `aircheck-invariants` has validated the Active Falsification Queue across weeks of rotating captures and newly surveyed multiplexes, several natural follow-ons sit cleanly outside this RFC's scope:
 
-- [Broadcast Truth Signals & Accurate Recording](ideas/broadcast-truth-signals.md) (`RFC 0003`) will build a low-latency streaming broadcast-state classifier directly on top of `SessionContext`, `StationProfile`, and the proven signal extractors in `aircheck-invariants`.
+- [Broadcast Truth Signals & Accurate Recording](0003-broadcast-truth-signals.md) (`RFC 0003`) will build a low-latency streaming broadcast-state classifier directly on top of `SessionContext`, `StationProfile`, and the proven signal extractors in `aircheck-invariants`.
 - Optional companion guide-adapter tools (kept outside `aircheck-wire` and `aircheck-corpus`) can snapshot local XMLTV or DVR guide metadata into `context.json` alongside `aircheck capture` and `aircheck survey`.
 - Pairing `aircheck replay` with `aircheck audit --format json` makes it straightforward to run private multi-week parser-regression diffs whenever a pull request modifies `aircheck-wire`, catching unintended verdict changes before merge.
 - If `aircheck-wire` later adds H.264/AVC (`stream_type 0x1B`) `GA94` SEI caption extraction or unencrypted ATSC 3.0 transport support, `SessionFacts` and `StationProfile` can extend naturally to audit those streams under the same invariant machinery.

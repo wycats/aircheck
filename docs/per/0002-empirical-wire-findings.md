@@ -1,7 +1,7 @@
 # Empirical Field Study: Multi-Tower ATSC 1.0 Signals & Commercial-Boundary Precision
 
 - **Linked RFC:** [0001-metadata-corpus-collector.md](../rfcs/0001-metadata-corpus-collector.md) (`stage: accepted`)
-- **Feeds into:** [broadcast-truth-signals.md](../rfcs/ideas/broadcast-truth-signals.md) (Stage 0)
+- **Feeds into:** [0003-broadcast-truth-signals.md](../rfcs/0003-broadcast-truth-signals.md) (Stage 1)
 - **Date:** 2026-12-29
 - **Tooling:** `aircheck` (`250dd4b+`), verified on 3 archived single-program recordings (`~5.75 GB` total) and 5 live ATSC 1.0 RF multiplexes (`30` virtual channels total).
 
