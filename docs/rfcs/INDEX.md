@@ -10,7 +10,7 @@
 
 - [0002-executable-canon.md](0002-executable-canon.md) — Executable Broadcast Canon & Invariant Audit
 
-## Proposal (Stage 1)
+## Accepted (Stage 2)
 
 - [0003-broadcast-truth-signals.md](0003-broadcast-truth-signals.md) — Broadcast Truth Signals & Accurate Recording
 

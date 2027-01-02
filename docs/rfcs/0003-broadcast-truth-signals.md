@@ -1,14 +1,14 @@
 ---
-stage: proposal
+stage: accepted
 ---
 
 # RFC: Broadcast Truth Signals & Accurate Recording
 
 ## Summary
 
-This RFC turns `aircheck`'s empirically validated broadcast canon into a real-time and retrospective broadcast-state classifier. It introduces one pure sans-I/O library crate, `crates/aircheck-truth`, exposing a unified streaming state machine (`BroadcastTruthEngine`) driven by the same `CorpusRecord` stream used offline in `aircheck-corpus` and live in `aircheck capture`. Keeping fallible schedule priors (`SchedulePriors`), station capability profiles (`StationProfileSet`), and observed in-band wire evidence strictly separated, `BroadcastTruthEngine` produces two complementary views over the same signal trackers: a low-latency incremental `TruthEvent` stream for live DVR control (sports overruns and schedule preemptions) and a retrospective finalized `TruthTimeline` (`ProgramSegment` and `BreakSpan` spans with bounded back-dating) for pixel-free commercial-cut export.
+This RFC turns `aircheck`'s empirically validated broadcast canon into a real-time and retrospective broadcast-state classifier. It introduces one pure sans-I/O library crate, `crates/aircheck-truth`, exposing a unified streaming state machine (`BroadcastTruthEngine`) driven by the same `CorpusRecord` stream used offline in `aircheck-corpus` and live in `aircheck capture`. Keeping fallible schedule priors (`SchedulePriors`), station capability profiles (`StationProfileSet`), and observed in-band wire evidence strictly separated, `BroadcastTruthEngine` produces two complementary views over the same signal trackers: a zero-latency append-only `TruthEvent` stream for live DVR control (sports overruns and schedule preemptions) and a retrospective finalized `TruthTimeline` (`ProgramSegment`, `BreakSpan`, optional `TargetAiringWindow`, and per-break `UnverifiedWindow` blind-spot bounds) for pixel-free commercial-cut export and target-show trimming.
 
-To keep `aircheck-truth` completely independent of any specific media server, this RFC pairs the core engine with two thin downstream consumers in `aircheck-cli`: an offline commercial-cut exporter (`aircheck truth`) that emits standard `.edl` or JSON cut lists gated by an explicit `CoverageClass`, and a live watcher (`aircheck watch`) that emits structured NDJSON events and webhook notifications when a live broadcast overruns or preempts its scheduled airing.
+To keep `aircheck` strictly DVR-agnostic while laying the foundation for a future native DVR to embed `aircheck-wire`, `aircheck-tuner`, and `aircheck-truth` in-process, this RFC pairs the core library with two thin CLI consumers in `aircheck-cli`: an offline commercial-cut and target-trim exporter (`aircheck truth`) speaking standard `.edl` and JSON gated by an explicit `CoverageClass` (`exit 5` below threshold), and a single-process live watcher (`aircheck watch`) that emits NDJSON events, fires LAN `http://` webhooks or `--exec` hooks on `Confidence::High` schedule shifts, and can tee live captures simultaneously to disk (`--out`).
 
 ```sh
 # 1. Export pixel-free commercial cuts from a completed capture (with honest coverage gating)
@@ -69,31 +69,35 @@ Second, a single pure sans-I/O crate, `crates/aircheck-truth`, exposes `Broadcas
 1. **A real-time incremental `TruthEvent` stream** emitted as records arrive. It answers "what is airing right now?" with low latency so a live watcher can extend a recording during a sports overrun or detect a breaking preemption before the scheduled slot expires.
 2. **A retrospective finalized `TruthTimeline`** emitted when a session finishes (or on bounded lookahead windows). It uses backward-looking anchors that are inherently unavailable at the exact millisecond an event begins, such as back-dating a `SilentVanc` break start by `30s` using `XdsSilence.last_vchip_pts_90khz`, confirming a `CLW(0xFF)` syndicated barter-pod entry against an `XDS -> None` avail `60s` later, pairing a `< 1s` `XDS` micro-blink with its surrounding splice, or clamping a production-card `XDS` restoration lag back to early caption onset.
 
-Third, `aircheck-truth` remains completely DVR-agnostic. Two thin consumers sit outside the core engine: an offline commercial-cut exporter that speaks `.edl` and structured JSON (with a thin optional Channels DVR push target), and a live overrun/preemption watcher that emits NDJSON and webhook hooks so external DVR schedulers or home-automation rules stay decoupled from `aircheck`.
+Third, `aircheck` remains strictly DVR-agnostic. Two thin consumers sit in `aircheck-cli` outside the core library: an offline exporter (`aircheck truth`) speaking pure `.edl` and structured JSON (so temporary third-party DVR push glue stays in companion scripts while a future native DVR can embed `aircheck-truth` directly), and a single-process live watcher (`aircheck watch`) that emits NDJSON, triggers LAN `http://` webhook or `--exec` hooks on `Confidence::High` schedule shifts, and optionally tees the live multiplex to corpus storage (`--out`) without taking a second tuner lock.
 
 ```text
   Offline .ts / events.jsonl.zst       Live port 65001 / HTTP capture
                │                                    │
-               └──────────────┐      ┌──────────────┘
-                              ▼      ▼
+               │                        ┌───────────┴──────────┐
+               │                        ▼                      ▼ (optional --out tee)
+               │              CorpusRecord stream        JsonlZstdSink
+               └──────────────┐         │               (corpus archive)
+                              ▼         ▼
                     CorpusRecord stream (signed 33-bit PTS)
                                   │
    SchedulePriors ────────────────┼───▶ ┌─────────────────────────────┐
    (ExternalEpg + live PSIP EIT)  │     │   crates/aircheck-truth     │
                                   │     │   BroadcastTruthEngine      │
-   StationProfileSet ─────────────┘     │   (pure sans-I/O)           │
-   (XdsAdBusMode, ClwProfile, AFD)      └──────┬───────────────┬──────┘
+   StationProfileSet ─────────────┘     │   (pure sans-I/O,           │
+   (XdsAdBusMode, ClwProfile, AFD)      │    embeddable in native DVR)│
+                                        └──────┬───────────────┬──────┘
                                                │               │
                         Real-time stream       │               │ Retrospective finalize()
                                                ▼               ▼
                                       Vec<TruthEvent>     TruthTimeline
-                                  (LiveOverrun, Break,   (BreakSpan, ProgramSegment,
-                                   Preempted, Active)     CoverageAssessment)
+                                  (LiveOverrun, Break,   (BreakSpan, UnverifiedWindow,
+                                   Preempted, Active)     TargetAiringWindow, Coverage)
                                                │               │
                                                ▼               ▼
                                      Consumer 2: Live    Consumer 1: Cut Exporter
-                                     Watcher (NDJSON     (.edl, JSON, optional
-                                     + Webhook hooks)    Channels DVR push w/ fallback)
+                                     Watcher (NDJSON     (pure .edl + --include-non-target,
+                                     + LAN webhook/exec)  JSON, exit 5 fallback gate)
 ```
 
 ### Walking through one evening of broadcast truth
@@ -106,15 +110,15 @@ At `19:00`, an operator records a half-hour `TV-G` syndicated quiz show on `affi
 
 At `t = 290.98s`, an isolated `s1..s6 CLW(0xFF)` burst fires while `XDS` stays `TV-G`, followed `0.6s` later by a `PaintOn -> PopOn` national commercial opening a 60-second syndicator barter pod (national ads bundled into the syndicated tape, `INV-305`). Real time sees the isolated `CLW` + `PaintOn` pair and enters `CommercialBreak` promptly. Sixty seconds later, a second `s1..s6 CLW(0xFF)` fires alongside `XDS -> None` as master control cuts to the affiliate-inserted local avail lasting `90s`, confirming the second half of the break (`INV-302`, `INV-303`). When `XDS` returns to `TV-G` and `PopOn` dialogue resumes `+0.2s` later, the engine returns to `ProgramActive`.
 
-When the recording finishes, `finalize()` produces a `TruthTimeline` with three exact `BreakSpan` cuts, each anchored to signed 33-bit `pts_90khz` boundaries, and tags the session `CoverageClass::Full` because both national barter pods (`CLW` + `PaintOn`) and uncaptioned local avails (`XDS -> None` + `CLW`) are covered cleanly. The offline exporter writes an `.edl` file (or pushes the cut spans to Channels DVR) in less than a second without decoding a single MPEG-2 video frame.
+When the recording finishes, `finalize()` produces a `TruthTimeline` with three exact `BreakSpan` cuts, each anchored to signed 33-bit `pts_90khz` boundaries, and tags the session `CoverageClass::Full` because both national barter pods (`CLW` + `PaintOn`) and uncaptioned local avails (`XDS -> None` + `CLW`) are covered cleanly. The offline exporter writes a pure `.edl` file (which companion scripts or a native DVR consume directly) in less than a second without decoding a single MPEG-2 video frame.
 
-#### Scene 2: Live sports overruns and schedule preemptions
+#### Scene 2: Live sports overruns, padded-recording trimming, and schedule preemptions
 
 The next evening, a live basketball broadcast runs eighteen minutes past `19:00` on `affiliate-a-hd`. Both `context.json` (`external_epg`) and local playout `PMT 0x87` dutifully flip to the `TV-G` syndicated quiz show at `19:00:00`.
 
 `BroadcastTruthEngine` is watching the live RF multiplex. Instead of seeing `PopOn` and `XDS = TV-G`, it observes sustained `EIA-608 RollUp(3)` captions, `0` `PopOn` frames, and `XDS 0x01:0x05 = None`. Because `PMT 0x87` is classified as local schedule automation (`INV-102`) rather than upstream program truth, the engine ignores the `19:00:00` `PMT` flip and emits `TruthEvent { regime: LiveOverrun, confidence: High }` once the live contradiction persists past the overrun debounce floor (for example, `90s` past scheduled start, or earlier if `RollUp` was already active continuously across the hour boundary).
 
-Consumer 2 (the live watcher) forwards that `LiveOverrun` event to the operator's webhook, which adds padding to the active DVR recording so the delayed quiz show will not be clipped. At `19:18:04`, master control cuts cleanly from the sports truck to the syndicated feed: `XDS` flips `None -> TV-G` and captions switch from `RollUp(3)` to `PopOn`. Within `+0.3s` (`INV-302`), the engine emits `ProgramActive` (`High` confidence), marking the true start of the quiz show in both the live stream and the finalized `ProgramSegment` timeline.
+Consumer 2 (the live watcher) forwards that `LiveOverrun` event to the operator's webhook, which adds padding to the active DVR recording so the delayed quiz show will not be clipped. At `19:18:04`, master control cuts cleanly from the sports truck to the syndicated feed: `XDS` flips `None -> TV-G` and captions switch from `RollUp(3)` to `PopOn`. Within `+0.3s` (`INV-302`), the engine emits `ProgramActive` (`High` confidence), marking the true start of the quiz show in both the live stream and the finalized `ProgramSegment` timeline. Afterwards, when Consumer 1 analyzes that `78m` padded recording with `--target-title "Syndicated Quiz Show"` and `--include-non-target`, `TruthTimeline.target_window` pins the actual airing to `[18:04, 48:04]`, emitting `.edl` cuts for the `0:00–18:04` basketball lead-in, all three commercial breaks, and the `48:04–78:00` trailing show so playback starts cleanly on the show's opening cue with zero manual scrubbing or spoilers.
 
 Schedule preemptions follow the same signal-preservation discipline. On a holiday morning when `external_epg` still schedules `"Weekday Morning Show"` while the station's on-wire `PSIP EIT` broadcasts `"138th Holiday Parade"`, `BroadcastTruthEngine` does not silently overwrite one guide with the other. It immediately emits `PriorDisagreementDetected` with `BroadcastRegime::SchedulePreempted`, preserving both titles (plus any observed upstream `XDS` program title) so a DVR automation knows the expected show was bumped without guessing whether the replacement matches the viewer's recording rule.
 
@@ -132,7 +136,7 @@ At `22:00`, the operator records a scripted drama on `affiliate-c-hd` (`xds_ad_b
 
 During the hour, `BroadcastTruthEngine` still catches every captioned national commercial via `PaintOn -> PopOn` (`INV-202`) and tracks `RollUp(2)` mid-pod ads (`INV-304`), so it can produce useful partial break hints. However, because `47 CFR § 79.1` leaves local affiliate commercial reels uncaptioned (`INV-103`) and this feed offers no non-caption local-avail boundary (`XDS`, `CLW`, or `AFD`), the engine knows structurally that uncaptioned local tails and uncaptioned local breaks may be invisible.
 
-Instead of pretending the resulting cut list is complete, `TruthTimeline.coverage` reports `CoverageClass::Partial` with explicit `blind_spots: [BlindSpot::NoLocalAvailBoundary]`. When Consumer 1 runs with `--min-coverage full` (the default for replacing DVR Comskip), it refuses to overwrite Channels DVR's commercial markers and exits cleanly with a clear fallback signal (`exit 5`) so Comskip handles that recording. Note the nuance of the two-layer VANC model (`INV-204`): if a syndicated tape airing later that night on the *same* `affiliate-c-hd` transmitter carries upstream `XDS` and produces clean `SilentVanc` `XdsSilence -> XdsResumed` breaks (as observed on the tested CBS overnight feed in `PER 0005`), the engine observes those live signals directly and upgrades that specific recording's coverage assessment to `CoverageClass::Full` rather than blindly assuming the transmitter can never carry `XDS`.
+Instead of pretending the resulting cut list is complete, `TruthTimeline.coverage` reports `CoverageClass::Partial` with explicit `blind_spots: [BlindSpot::NoLocalAvailBoundary]` **and** records the exact per-break `UnverifiedWindow` intervals (`[last_captioned_commercial_end .. next_dialogue_start]`) where uncaptioned local reels or network promo tails may sit. When Consumer 1 runs with `--min-coverage full` (the default for replacing full-file video Comskip), it writes zero `.edl` cuts and exits cleanly with code `5` so simple external workflows leave full-file fallback intact, while a native DVR reading `TruthTimeline` JSON can run lightweight audio/video detection strictly on those ~5% unverified slices (or skip only the verified captioned portions safely without risking clipped Act dialogue). Note the nuance of the two-layer VANC model (`INV-204`): if a syndicated tape airing later that night on the *same* `affiliate-c-hd` transmitter carries upstream `XDS` and produces clean `SilentVanc` `XdsSilence -> XdsResumed` breaks (as observed on the tested CBS overnight feed in `PER 0005`), the engine observes those live signals directly and upgrades that specific recording's coverage assessment to `CoverageClass::Full` rather than blindly assuming the transmitter can never carry `XDS`.
 
 ## Reference-Level Explanation
 
@@ -145,9 +149,9 @@ This RFC adds one pure sans-I/O library crate, `crates/aircheck-truth`, to the e
 | `aircheck-wire` | Sans-I/O MPEG-TS demuxer, PSI/PSIP, MPEG-2 anchor-interval reorderer, EIA-608/XDS/CEA-708, `DTG1` AFD, and AC-3 header parsers | Pure sans-I/O (`&[u8]` in, `WireRecord` out); zero network, disk, or async dependencies |
 | `aircheck-corpus` | `SessionManifest`, `CorpusRecord` / `CorpusEvent` envelope, `VchipSilenceTracker`, reversible `CorpusSink` (`JsonlZstdSink`), streaming reader (`iter_records_tolerant`), and offline `replay_session` | Local filesystem / zstd serialization |
 | `aircheck-invariants` | `SchedulePriors` / `SessionContext`, `StationProfileSet`, streaming `SessionFactsAccumulator`, executable canon `Invariant` registry, drift comparator, and Active Queue accumulators | Pure offline computation over `CorpusRecord` streams and deserialized JSON (with thin file loaders); zero network, tuner, or async dependencies |
-| `aircheck-truth` | Unified streaming `BroadcastTruthEngine`, incremental `TruthEvent` stream, retrospective `TruthTimeline` (`ProgramSegment`, `BreakSpan`, `CoverageAssessment`), EDL / JSON formatters, and `proptest` synthetic broadcast-regime generators | Pure sans-I/O (`&CorpusRecord` in, `Vec<TruthEvent>` / `TruthTimeline` out); zero network, HTTP, disk, or async dependencies |
+| `aircheck-truth` | Unified streaming `BroadcastTruthEngine`, incremental `TruthEvent` stream, retrospective `TruthTimeline` (`ProgramSegment`, `BreakSpan`, `UnverifiedWindow`, `TargetAiringWindow`, `CoverageAssessment`), EDL / JSON formatters, and `proptest` synthetic broadcast-regime generators | Pure sans-I/O (`&CorpusRecord` in, `Vec<TruthEvent>` / `TruthTimeline` out); zero network, HTTP, disk, or async dependencies |
 | `aircheck-tuner` | HDHomeRun HTTP discovery/status, unlocked port `65001` UDP/RTP capture with hardware PID filtering, and polite contention yield | Network I/O |
-| `aircheck-cli` | `aircheck` binary exposing `ingest`, `capture`, `survey`, `summary`, `replay`, `inspect`, `timeline`, `audit`, and now `truth` and `watch` | CLI process boundary, file I/O, and optional webhook / DVR HTTP client calls |
+| `aircheck-cli` | `aircheck` binary exposing `ingest`, `capture`, `survey`, `summary`, `replay`, `inspect`, `timeline`, `audit`, and now `truth` and `watch` | CLI process boundary, file I/O, and optional LAN `http://` webhook / `--exec` dispatch |
 
 #### Refactoring seam with `aircheck-invariants`
 
@@ -277,7 +281,7 @@ pub enum TruthEventKind {
 }
 ```
 
-Keeping `TruthEvent` append-only with explicit `ConfidenceUpgraded` and `AnchorRefined` records preserves low latency for live watchers without lying about precision. When `PaintOn` opens a `SilentVanc` break at `180.71s`, a live consumer receives `RegimeEntered(CommercialBreak, Medium)` immediately; at `211.81s`, `XdsSilence` emits `ConfidenceUpgraded(CommercialBreak, High, anchored_pts_90khz: 181.8s)`. Whether live webhooks should subscribe directly to append-only revisions or apply a configurable lookahead buffer is left explicitly open in `Unresolved Questions`.
+Keeping `TruthEvent` zero-latency and append-only with explicit `ConfidenceUpgraded` and `AnchorRefined` records preserves minimum latency for live watchers without lying about precision. When `PaintOn` opens a `SilentVanc` break at `180.71s`, a live consumer receives `RegimeEntered(CommercialBreak, Medium)` immediately; at `211.81s`, `XdsSilence` emits `ConfidenceUpgraded(CommercialBreak, High, anchored_pts_90khz: 181.8s)`. Primary schedule triggers (`LiveOverrun` after its debounce floor and `SchedulePreempted` immediately on `PSIP EIT` conflict) already emit at `Confidence::High` on first arrival, and `aircheck watch --webhook` filters to `Confidence::High` schedule shifts without introducing an internal lookahead ring buffer inside `BroadcastTruthEngine`.
 
 #### View 2: Retrospective finalized `TruthTimeline`
 
@@ -308,6 +312,14 @@ pub struct ProgramTruthTimeline {
     pub segments: Vec<ProgramSegment>,
     /// Cut-enriched commercial break list corresponding to CommercialBreak intervals.
     pub breaks: Vec<BreakSpan>,
+    /// Unverified inter-caption / blind-spot windows (e.g. CBS uncaptioned local avails
+    /// or FOX 63–79s uncaptioned network promo tails) available for slice-only fallback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_windows: Vec<UnverifiedWindow>,
+    /// Optional resolved bounds of the viewer's target show on padded recordings
+    /// (matched from `TruthConfig.target_title` or a sole scheduled prior in `SessionContext`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_window: Option<TargetAiringWindow>,
     pub overruns: Vec<OverrunWindow>,
     pub preemptions: Vec<PreemptionNotice>,
 }
@@ -329,10 +341,34 @@ pub struct BreakSpan {
     /// or when a silent return bumper precedes spoken captions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_exit_pts_90khz: Option<u64>,
-    /// First post-break program caption EOC frame, allowing exporters to preserve or
+    /// First post-break program caption EOC frame, allowing consumers to preserve or
     /// trim uncaptioned return bumpers (~19s syndicated bumper, FALSIFIED-001) deterministically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_post_break_caption_pts_90khz: Option<u64>,
+    /// Optional unverified trailing window immediately following the verified captioned
+    /// half of this break (e.g. uncaptioned local avail or FOX network-only promo tail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified_tail: Option<UnverifiedWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnverifiedWindow {
+    pub start_pts_90khz: u64,
+    pub end_pts_90khz: u64,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub reason: BlindSpot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetAiringWindow {
+    pub title: String,
+    pub start_pts_90khz: u64,
+    pub end_pts_90khz: u64,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub confidence: Confidence,
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +422,9 @@ pub struct TruthConfig {
     /// Optional explicit ProgramProfile ID binding (`(target_program, profile_id)`),
     /// where `None` targets a sole observed program for offline single-program files.
     pub explicit_profile_override: Option<(Option<u16>, String)>,
+    /// Optional target program title used in `finalize()` to resolve `TargetAiringWindow`
+    /// on padded recordings without making the streaming state machine show-aware.
+    pub target_title: Option<String>,
     /// Minimum sustained contradiction duration before emitting `LiveOverrun` (default: 90s).
     pub overrun_confirm_secs: f64,
     /// Maximum plausible commercial-break duration before treating an unrated span as a
@@ -506,54 +545,56 @@ pub struct CoverageAssessment {
 
 Evaluating coverage from *observed* signals in addition to the station profile handles both the two-layer VANC splice model (`INV-204`) and non-commercial public television cleanly:
 
-- A CBS network drama on an `UpstreamAbsent` affiliate lands in `CoverageClass::Partial` (`blind_spots: [BlindSpot::NoLocalAvailBoundary]`, `recommend_comskip_fallback: true`), whereas an overnight syndicated tape on the exact same transmitter that carries active `XDS` and produces clean `SilentVanc` `XdsSilence -> XdsResumed` breaks upgrades automatically to `CoverageClass::Full` (`recommend_comskip_fallback: false`).
+- A CBS network drama on an `UpstreamAbsent` affiliate lands in `CoverageClass::Partial` (`blind_spots: [BlindSpot::NoLocalAvailBoundary]`, `recommend_comskip_fallback: true`) and records exact per-break `UnverifiedWindow` bounds between each break's last captioned commercial and the returning `PopOn` dialogue so a native DVR can run slice-only fallback (or skip verified captioned halves safely). Conversely, an overnight syndicated tape on the exact same transmitter that carries active `XDS` and produces clean `SilentVanc` `XdsSilence -> XdsResumed` breaks upgrades automatically to `CoverageClass::Full` (`recommend_comskip_fallback: false`).
 - A non-commercial public-broadcast documentary carrying clean continuous `XDS` (`0` breaks, `0` RF errors) scores `CoverageClass::Full` (recording `"non_commercial_continuous"` in `observed_signals`) rather than falsely failing into Comskip fallback.
-- An `InjectsNone` primetime show on the tested FOX affiliate where `3 / 5` breaks carried local avails while `2 / 5` were network-only breaks with `63–79s` uncaptioned network promo tails (`INV-303`) downgrades cleanly to `CoverageClass::Partial` with `BlindSpot::UncaptionedNetworkPromoTail`, letting operators either defer to Comskip (`--min-coverage full`) or opt into partial cuts explicitly (`--min-coverage partial`).
+- An `InjectsNone` primetime show on the tested FOX affiliate where `3 / 5` breaks carried local avails while `2 / 5` were network-only breaks with `63–79s` uncaptioned network promo tails (`INV-303`) downgrades cleanly to `CoverageClass::Partial` with `BlindSpot::UncaptionedNetworkPromoTail` and attaches `unverified_tail` windows to those two specific breaks, letting simple workflows defer (`--min-coverage full`) while a native DVR can run targeted fallback strictly across those two ~75-second slices (~5% of the recording).
 
 ### Downstream consumers and `aircheck-cli` surface
 
-Two thin subcommands in `crates/aircheck-cli` connect `aircheck-truth` to real household DVRs without pulling DVR state management into the library crate.
+Two thin, strictly DVR-agnostic subcommands in `crates/aircheck-cli` expose `aircheck-truth` over standard files, `.edl`, NDJSON, and generic LAN webhooks. Third-party DVR push logic (such as temporary Channels DVR hooks) lives in external companion scripts, while a future native Rust DVR links `aircheck-wire`, `aircheck-tuner`, and `aircheck-truth` directly in-process.
 
-#### Consumer 1: Commercial-cut exporter (`aircheck truth`)
+#### Consumer 1: Commercial-cut and target-trim exporter (`aircheck truth`)
 
 ```text
 aircheck truth <SESSION_DIR | RECORDING.ts>
     [--profiles <FILE>]               Optional local StationProfileSet JSON baseline
     [--profile <ID>]                  Explicit ProgramProfile ID (paired with --program on multi-program inputs)
     [--context <FILE>]                Optional SessionContext JSON override (auto-loads <SESSION_DIR>/context.json if present)
-    [--program <NUM>]                 Target MPEG program number (required for --format edl / --push-channels on multi-program inputs)
-    [--format <json|edl|channels-json>] Output format (default: json)
-    [--min-coverage <full|partial>]   Refuse EDL export and DVR push when coverage < threshold (default: full)
-    [--push-channels <URL>]           Optional Channels DVR file edit endpoint (/dvr/files/{id}/comskip/edit)
-    [--dry-run]                       Print payload and coverage verdict without calling --push-channels
+    [--program <NUM>]                 Target MPEG program number (required for --format edl on multi-program inputs)
+    [--target-title <TITLE>]          Optional target program title for resolving TargetAiringWindow on padded recordings
+    [--include-non-target]            In --format edl, also emit cut intervals for pre-show overrun lead-in and post-show tail outside TargetAiringWindow
+    [--format <json|edl>]             Output format (default: json)
+    [--min-coverage <full|partial>]   Refuse EDL export when coverage < threshold (default: full)
 ```
 
 When passed a raw `.ts` or `.mpg` file directly, `aircheck truth` streams packets through `WireDemuxer`, `VchipSilenceTracker`, and `BroadcastTruthEngine` in memory with zero intermediate disk writes, anchoring `origin_pts_90khz` to the target program's initial video/PCR PTS so `.edl` timestamps match media-player `t = 0`. When passed a `SESSION_DIR`, it automatically loads a sibling `<SESSION_DIR>/context.json` if present (matching `aircheck audit`), with `--context` overriding it.
 
-On multi-program captures (including channel-share multiplexes carrying two `.1` HD programs), `--format json` exports every observed program in `TruthTimeline.programs` unless filtered by `--program`, whereas `--format edl` and `--push-channels` require an explicit `--program <NUM>` (exiting `1` with a listing of observed programs and virtual channels if omitted) so cuts can never target the wrong sibling channel.
+On multi-program captures (including channel-share multiplexes carrying two `.1` HD programs), `--format json` exports every observed program in `TruthTimeline.programs` unless filtered by `--program`, whereas `--format edl` requires an explicit `--program <NUM>` (exiting `1` with a listing of observed programs and virtual channels if omitted) so cuts can never target the wrong sibling channel.
 
-`--format edl` always writes pure 3-column tab-separated MPlayer/Kodi/Plex/Channels rows (`<start_secs>\t<end_secs>\t0`) to `stdout` and prints the human-readable coverage summary to `stderr`, avoiding TTY-dependent formatting surprises. `--format json` always prints the full `TruthTimeline` (including `coverage`) regardless of `--min-coverage`. For `--format edl` and `--push-channels`, if `timeline.coverage.class < min_coverage`, `aircheck truth` writes zero EDL cuts, makes zero HTTP mutations, explains the shortfall on `stderr`, and exits with code `5` (coverage below threshold) so a post-recording hook leaves Channels DVR's built-in Comskip intact. The exact Channels DVR `/dvr/files/{id}/comskip/edit` JSON payload contract is deliberately flagged for empirical verification in Stage 2 rather than assumed from memory.
+`--format edl` always writes pure 3-column tab-separated MPlayer/Kodi/Plex/Channels rows (`<start_secs>\t<end_secs>\t0`) to `stdout` and prints the human-readable coverage summary to `stderr`, avoiding TTY-dependent formatting surprises. By default, `.edl` closes each break at the wire splice (`XDS -> Rated` / `XdsResumed`, preserving uncaptioned return bumpers like the `~19s` syndicated intro bumper in `FALSIFIED-001` so applause or early dialogue is never clipped) while `TruthTimeline` JSON exposes `first_post_break_caption_pts_90khz` for consumers that want tighter caption-start jumps. When `--include-non-target` is passed and `target_window` resolved cleanly, `--format edl` merges pre-show overrun lead-in (`0.00 .. target_window.start_secs`) and trailing post-show padding (`target_window.end_secs .. session_end_secs`) into the emitted cut list alongside commercial breaks.
 
-#### Consumer 2: Live overrun & preemption watcher (`aircheck watch`)
+`--format json` always prints the full `TruthTimeline` (including `coverage`, `target_window`, and `unverified_windows`) regardless of `--min-coverage`. For `--format edl`, if `timeline.coverage.class < min_coverage`, `aircheck truth` writes zero EDL rows, explains the shortfall on `stderr`, and exits with code `5` (coverage below threshold) so a post-recording hook knows to invoke or preserve fallback commercial detection.
+
+#### Consumer 2: Single-process live overrun & preemption watcher (`aircheck watch`)
 
 ```text
-aircheck watch (--tuner <URL> --rf <CH> | --stream <NDJSON_OR_FIFO>)
+aircheck watch --tuner <URL> --rf <CH>
     [--tuner-index <N>]               HDHomeRun unlocked port 65001 tuner index (default: 1)
     [--filter <SPEC>]                 Hardware PID filter (default: auto:all, or auto when targeting a sole primary program)
     [--udp-port <PORT>]               Local UDP bind port for port 65001 capture (default: 0 = ephemeral)
     [--profiles <FILE>]               Optional local StationProfileSet JSON baseline
     [--context <FILE>]                Optional external EPG SessionContext JSON
     [--program <NUM>...]              Optional program filter (default: all active programs on mux)
-    [--webhook <URL>]                 POST JSON TruthEvent payloads on actionable regime shifts
+    [--webhook <URL>]                 POST JSON TruthEvent payloads over LAN http:// on Confidence::High schedule shifts
     [--exec <CMD>]                    Invoke a local hook script with JSON event on stdin
     [--out <CORPUS_ROOT>]             Optional simultaneous corpus archival (rotated hourly subdirectories, matching `aircheck capture --out`)
     [--rotate-secs <N>]               Session rotation interval when --out is set (default: 3600)
     [--auto-resume]                   Wait with backoff and resume on preemption or transient tuner error
 ```
 
-Note that `aircheck capture` defaults `--filter` to `auto` (`AutoFilterMode::Primary`, hardware-filtering to the primary HD program only); because `aircheck watch` monitors all active programs on a multiplex unless filtered with `--program`, it defaults `--filter` to `auto:all` so sibling channel-share feeds are not dropped by tuner hardware filtering.
+Note that `aircheck capture` defaults `--filter` to `auto` (`AutoFilterMode::Primary`, hardware-filtering to the primary HD program only); because `aircheck watch` monitors all active programs on a multiplex unless filtered with `--program`, it defaults `--filter` to `auto:all` so sibling channel-share feeds are not dropped by tuner hardware filtering. Passing `--out <CORPUS_ROOT>` runs `BroadcastTruthEngine` and `JsonlZstdSink` as a single-process tee over one unlocked port `65001` UDP socket, avoiding a second tuner lock and avoiding IPC framing overhead in `aircheck-cli`.
 
-`aircheck watch` writes one JSON `TruthEvent` per line (NDJSON) to `stdout` so Unix pipelines, `jq`, or home-automation daemons can consume live state directly. When `--webhook` or `--exec` is set, it fires debounced notifications specifically on actionable schedule events (`LiveOverrun`, `SchedulePreempted`, and the subsequent `ProgramActive` handoff), with bounded retry and non-blocking delivery so a slow webhook receiver never stalls UDP `65001` packet ingestion. Because `aircheck-cli` currently compiles `ureq` with `default-features = false` (plain `http://` LAN endpoints only), Stage 2 must decide whether `--webhook` and `--push-channels` remain LAN `http://`-only initially or enable `ureq` TLS for remote `https://` targets.
+`aircheck watch` writes one JSON `TruthEvent` per line (NDJSON) to `stdout` so Unix pipelines, `jq`, or home-automation daemons can consume the full zero-latency append-only stream directly. When `--webhook` or `--exec` is set, it fires debounced notifications strictly on `Confidence::High` actionable schedule shifts (`LiveOverrun`, `SchedulePreempted`, and the subsequent `ProgramActive` handoff), using plain LAN `http://` via `aircheck-cli`'s existing `ureq` (`default-features = false`) with bounded retry and non-blocking delivery so a slow webhook receiver never stalls UDP `65001` packet ingestion.
 
 ### Dual verification strategy (`proptest` + archived corpus golden suite)
 
@@ -573,9 +614,7 @@ Second, structural wire signals carry unavoidable physical latency and coverage 
 
 Third, several supporting signals in the canon are still accumulating multi-network evidence in the Active Falsification Queue of `broadcast-signal-invariants.md`: FOX second-genre `INV-303` replication, CBS/FOX `INV-304` live-news replication, cross-drama replication of NBCUniversal's 5-frame `PaintOn(".") -> EDM` wake pulse, and Spanish `CEA-708 Service 2/3` silence outside the tested NBC drama. Guarding those signals cleanly behind conservative corroboration rules avoids over-fitting today, but means some break-exit refinements will evolve during Stage 2 and Stage 3 dogfooding.
 
-Fourth, attaching `aircheck watch` mid-broadcast incurs a cold-start window (`BroadcastRegime::Uncertain`) where pre-boundary `RollUp` continuity or a preceding `PaintOn` cue cannot be seen, and running a live watcher requires a dedicated unlocked tuner slot unless unified with continuous `aircheck capture` on the same multiplex (see Unresolved Question 3).
-
-Fifth, adding thin DVR-facing adapters (`--push-channels` and `--webhook`) introduces a modest external integration surface whose upstream HTTP contracts (such as Channels DVR's internal comskip edit endpoint) are not governed by formal public standards and could change across third-party server updates.
+Fourth, attaching `aircheck watch` mid-broadcast incurs a cold-start window (`BroadcastRegime::Uncertain`) where pre-boundary `RollUp` continuity or a preceding `PaintOn` cue cannot be seen, and running `aircheck watch --out` as a single-process tee means restarting the watcher during iteration briefly interrupts simultaneous corpus archival on that multiplex (a temporary CLI tradeoff accepted because the upcoming native DVR will embed the crates in-process).
 
 ## Rationale and Alternatives
 
@@ -591,11 +630,21 @@ A faster way to ship immediate value would be writing two small, independent too
 
 The problem is that both consumers depend on the exact same subtle broadcast machinery. A live overrun watcher still has to distinguish `ExternalEpg` from on-wire `PSIP EIT`, ignore wall-clock `PMT 0x87` flips, absorb mid-pod `RollUp(2)` commercials, avoid misreading a `5-frame` `PaintOn(".") -> EDM` wake pulse, respect the two-layer `XdsAdBusMode` model, and degrade cleanly under local RF `TE`/`CG` bursts. Splitting those rules across two codebases guarantees behavioral drift and doubles the testing burden. Unifying them inside one pure sans-I/O `BroadcastTruthEngine` lets one `proptest` and archived-corpus regression suite harden both live watching and offline EDL generation together.
 
-### Alternative 3: Build a full replacement DVR or transparent HDHomeRun tuner proxy now
+### Alternative 3: Build a full replacement DVR or transparent HDHomeRun tuner proxy inside this RFC
 
-A third option is to jump straight to controlling recordings end-to-end, either by building a DVR scheduler/recorder inside `aircheck` or by inserting a transparent HDHomeRun HTTP/UDP tuner proxy so `aircheck` sits inline on every live tuner stream automatically (as sketched in [`ideas/dvr-drop-in-adapters.md`](ideas/dvr-drop-in-adapters.md)). Controlling the entire recording loop would eliminate webhook glue and let `aircheck` inspect streams without needing a second tuner lock.
+A third option is to jump straight to controlling recordings end-to-end inside this RFC, either by building a full DVR scheduler, recorder, and player here or by inserting a transparent HDHomeRun HTTP/UDP tuner proxy so `aircheck` sits inline on every live tuner stream automatically (as sketched in [`ideas/dvr-drop-in-adapters.md`](ideas/dvr-drop-in-adapters.md)). Controlling the entire recording loop would eliminate webhook glue and let `aircheck` inspect streams without needing a second tuner lock.
 
-That scope is far too heavy for this stage. Mature DVRs (Channels DVR, Plex, Jellyfin, Emby) already solve storage management, client playback apps across TVs and phones, remote access, and library UIs well, while a transparent tuner proxy introduces latency, contention, and LAN discovery risks (`port 65001` broadcast handling) that are completely orthogonal to proving out broadcast-truth accuracy. Keeping `aircheck-truth` DVR-agnostic and starting with thin offline export and passive unlocked-tuner watching delivers immediate reliability gains with minimal operational blast radius, while leaving the transparent proxy cleanly open for a future RFC once the truth engine proves itself in daily use.
+Even when the longer-term roadmap explicitly aims to supersede third-party DVRs with a dedicated native recorder/player, bundling recording management, storage indexing, and playback UI into the same RFC as the broadcast-truth state machine would entangle two separable problems. Keeping `aircheck-truth` as a pure sans-I/O library crate—and keeping `aircheck-cli` strictly DVR-agnostic—delivers immediate value through thin companion glue on existing DVRs today while giving a future native Rust DVR a clean, battle-tested broadcast-truth engine (`aircheck-wire` + `aircheck-tuner` + `aircheck-truth`) to embed directly in-process without rewriting a single broadcast rule or maintaining throwaway IPC layers.
+
+### Design Steering Decisions (Stage 1 → Stage 2)
+
+During Stage 1 Design Steering, four load-bearing boundary choices and three defaults were settled explicitly:
+
+- **DVR-agnostic `aircheck-cli`:** Third-party DVR HTTP pushers (`--push-channels`, `--dry-run`, `--format channels-json`) stay out of `aircheck-cli`, keeping the CLI aligned with `RFC 0001`/`0002` while companion glue handles short-term third-party DVR integration ahead of a native DVR embedding `aircheck-truth`.
+- **Show-agnostic engine + optional target-airing resolution:** `BroadcastTruthEngine` stays show-agnostic for multi-hour multiplexes, while `TruthTimeline.target_window` and `--include-non-target` on `.edl` let padded sports recordings skip pre-show overrun lead-in and post-show tails cleanly.
+- **Single-process `watch --out` tee without IPC:** `aircheck watch --out` avoids designing and maintaining a cross-process NDJSON/socket framing seam in `aircheck-cli` because the planned native DVR will link the Rust crates in-process.
+- **Per-break `UnverifiedWindow` metadata alongside `CoverageClass`:** Exposing exact `[last_captioned_commercial_end .. next_dialogue_start]` blind-spot windows lets a native DVR run slice-only audio/video fallback (~5% of the recording) on `Partial` CBS/FOX feeds rather than decoding full hours.
+- **Defaults:** Zero-latency append-only `TruthEvent` emission (filtering webhooks to `Confidence::High` schedule shifts rather than buffering in a 35s ring), `.edl` exits at the wire splice preserving uncaptioned return bumpers (`first_post_break_caption_pts_90khz` preserved in JSON), and plain LAN `http://` webhooks via `ureq` (`default-features = false`).
 
 ### Impact of doing nothing
 
@@ -613,49 +662,17 @@ Finally, the dual-view design (`TruthEvent` real-time incremental stream + `Trut
 
 ## Unresolved Questions
 
-### Before Stage 2 (Design Steering)
-
-Four load-bearing interface questions should be settled before advancing this RFC to Stage 2 implementation.
-
-#### 1. Real-time event stability: append-only revisions vs. windowed delayed emission
-
-Note that the primary `aircheck watch --webhook` triggers (`LiveOverrun` after its `90s` debounce and `SchedulePreempted` immediately on `PSIP EIT` disagreement) do not suffer the `30s` `XdsSilence` lag; this choice primarily affects live `CommercialBreak` consumers on `SilentVanc` stations (where `PaintOn` fires `30s` before `XdsSilence`) and `InjectsNone` barter-pod entries (where `CLW(0xFF)` precedes `XDS -> None` by `30–90s`). Live consumers need a predictable contract for how tentative detections and retrospective refinements appear on the wire.
-
-1. **Append-only live events with explicit refinement records (proposed default):** Emit `RegimeEntered(Medium)` immediately on first cue, followed by `ConfidenceUpgraded` / `AnchorRefined` when delayed confirmation arrives. Live overrun/preemption consumers get minimum latency, and callers that only want high-confidence transitions filter on `confidence == High`.
-2. **Configurable bounded-lookahead delay window (`--lookahead-secs N`):** Hold incremental `TruthEvent` emission in a ring buffer for `N` seconds (for example, `35s`) so `BroadcastTruthEngine` resolves `XdsSilence` and micro-blinks internally before emitting a single immutable transition per boundary.
-3. **Engine emits append-only; `aircheck watch` offers optional `--stable-only` / `--lookahead-secs`:** Keep the core sans-I/O engine zero-latency and push optional delay smoothing to the CLI watcher layer.
-
-#### 2. Hybrid Comskip fallback contract: program-level vs. per-break coverage granularity
-
-`CoverageAssessment` scores each recorded program with one `CoverageClass` (`Full`, `Partial`, `Unsupported`) deciding whether Consumer 1 replaces Comskip outright or defers to fallback. On `InjectsNone` primetime feeds such as the tested FOX affiliate (`INV-303`), however, `3 / 5` breaks carried local avails while `2 / 5` were network-only breaks with `63–79s` uncaptioned network promo tails. Since `BreakSpan` already carries per-break `confidence`, the Stage 2 choice is how much fallback granularity to commit to now:
-
-1. **Program-level `CoverageClass` only (proposed default):** Keep one clean binary contract per recording (`replace Comskip` vs. `defer to Comskip`), accepting that network-only primetime promo tails either stay on Comskip fallback (`Partial`) or remain unclipped if an operator opts into `--min-coverage partial`.
-2. **Program-level `CoverageClass` plus explicit per-break fallback metadata (`uncaptioned_tail_risk` / unverified gap windows):** Emit one program-level recommendation for simple DVR integrations while committing in Stage 2 to per-break gap metadata so a future hybrid merger can ask Comskip to refine only ambiguous `60–180s` windows rather than decoding the entire hour.
-
-#### 3. Live transport wiring between `aircheck capture` and `aircheck watch`
-
-An operator who already runs continuous `aircheck capture --rf 30 --duration 0` to build their daily corpus should not need a second physical tuner lock just to watch the same multiplex for sports overruns. The current draft sketches both `--out` and `--stream` on `aircheck watch`; Stage 2 should pick one clean primary wiring model (and drop unused flags):
-
-1. **Unified single-process tee (proposed default — `aircheck watch --out <CORPUS_ROOT>`, dropping `--stream`):** One process owns the unlocked port `65001` UDP socket, feeds every `CorpusRecord` to both `JsonlZstdSink` and `BroadcastTruthEngine`, and eliminates IPC completely.
-2. **Decoupled NDJSON stream (`aircheck capture --emit-ndjson` piped to `aircheck watch --stream -`, dropping direct `--tuner` / `--out` ownership from `watch`):** Keeps long-running corpus archival isolated from webhook/watcher restarts, at the cost of a small streaming framing protocol.
-3. **Tailing live concatenated zstd frames in `events.jsonl.zst` (dropping both `--tuner` and `--out` from `watch`):** Zero changes to `aircheck capture`, but adds up to `15s` flush latency (`JsonlZstdSink.flush_interval`) and complicates session rotation across hourly boundaries (`--rotate-secs 3600`).
-
-#### 4. Boundary for DVR-specific HTTP pushers
-
-`aircheck-truth` is strictly DVR-agnostic, leaving a clean question about where thin DVR-specific HTTP clients (starting with Channels DVR's `/dvr/files/{id}/comskip/edit`) should live:
-
-1. **Thin optional flag inside `aircheck-cli` (proposed default — keeps `--push-channels` and `--dry-run`):** Convenient single-binary deployment for the primary real-world target while keeping HTTP logic strictly outside `aircheck-truth`, `aircheck-invariants`, and `aircheck-wire` (LAN `http://`-only unless `ureq` TLS is enabled).
-2. **Strict stdout-only `aircheck truth --format edl|channels-json` (drops `--push-channels` and `--dry-run` from `aircheck-cli`):** Keeps `aircheck-cli` completely free of third-party DVR HTTP APIs, TLS, and auth quirks; DVR-specific push calls live in companion scripts or a future adapter crate under [`ideas/dvr-drop-in-adapters.md`](ideas/dvr-drop-in-adapters.md).
+*(All Stage 1 Design Steering questions were resolved prior to Stage 2 acceptance; see `Design Steering Decisions (Stage 1 → Stage 2)` above.)*
 
 ### During Stage 2 (Implementation)
 
 #### Incremental signal hooks in `aircheck-invariants`
 
-Implementation will need to factor shared incremental wire-signal tracking (especially immediate `PaintOn(".") -> EDM` sync-dot detection, `280 ms` `CLW(0xFF)` burst completion, `RollUp` span transitions, live `PSIP EIT` ingestion, and `CEA-708 Service 2/3` live silence checks) cleanly out of `SessionFactsAccumulator` in `crates/aircheck-invariants/src/facts.rs` so `aircheck-invariants` and `aircheck-truth` never diverge on low-level `EIA-608`/`CEA-708`/`XDS` edge cases.
+Implementation will factor shared incremental wire-signal tracking (especially immediate `PaintOn(".") -> EDM` sync-dot detection, `280 ms` `CLW(0xFF)` burst completion, `RollUp` span transitions, live `PSIP EIT` ingestion, incremental `titles_compatible` disagreement checks, program-scoped `explicit_profile_override`, and `CEA-708 Service 2/3` live silence checks) cleanly out of `SessionFactsAccumulator` in `crates/aircheck-invariants/src/facts.rs` so `aircheck-invariants` and `aircheck-truth` never diverge on low-level `EIA-608`/`CEA-708`/`XDS` edge cases.
 
-#### Empirical verification of Channels DVR `/dvr/files/{id}/comskip/edit` payload
+#### Target-airing boundary heuristics for `--include-non-target`
 
-Before implementing `--push-channels` (if kept in `aircheck-cli`) or `--format channels-json`, Stage 2 must empirically capture and verify the exact HTTP method, request JSON schema, and response semantics accepted by Channels DVR's `/dvr/files/{id}/comskip/edit` endpoint against a live local server, and document any version caveats rather than guessing field names.
+Stage 2 implementation will lock down the exact matching and clamping rules for resolving `TargetAiringWindow` on padded recordings when two adjacent shows share the same rating (e.g., two back-to-back `TV-G` `PopOn` syndicated shows separated only by `INV-306` handoff cues, or a `LiveOverrun` that ends cleanly into the target show followed by local news).
 
 ### In Stage 3 (Real-Use Observation)
 

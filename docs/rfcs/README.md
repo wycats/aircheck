@@ -4,7 +4,7 @@ Staged design proposals and architecture map for `aircheck`. Everyday present-te
 
 ## Current Epic: Broadcast Truth Signals & Accurate Recording
 
-- **RFC 0003 (`proposal → accepted`):** [0003-broadcast-truth-signals.md](0003-broadcast-truth-signals.md) — pure sans-I/O `aircheck-truth` streaming broadcast-state engine (`TruthEvent` + `TruthTimeline` + honest `CoverageClass`) with thin `.edl` commercial-cut export (`aircheck truth`) and live sports-overrun / preemption watching (`aircheck watch`).
+- **RFC 0003 (`accepted → available`):** [0003-broadcast-truth-signals.md](0003-broadcast-truth-signals.md) — pure sans-I/O `aircheck-truth` streaming broadcast-state engine (`TruthEvent`, `TruthTimeline` with `TargetAiringWindow` & per-break `UnverifiedWindow`, honest `CoverageClass`) plus DVR-agnostic `aircheck truth` (`.edl`/JSON) and single-process `aircheck watch --out` CLI consumers.
 - **RFC 0002 (`available → recommended`):** [0002-executable-canon.md](0002-executable-canon.md) — executable invariant suite, `SchedulePriors`, station capability profiles, and daily `aircheck audit` + webhook alerting running in production; observe multi-week drift and Active Queue behavior before freezing at Stage 4.
 
 ## Settled Practice (Stage 4)
