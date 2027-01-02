@@ -2136,3 +2136,72 @@ fn colleague_distillation_blockers_regressions() {
     let o305 = fast_clw_rep.outcomes.iter().find(|o| o.invariant_id == "INV-305").unwrap();
     assert_eq!(o305.verdict, Verdict::Pass);
 }
+
+#[test]
+fn inv305_distinguishes_barter_pod_entries_and_live_rollup_clears_from_mid_act_fps() {
+    let mut cat = arch_a_catalog();
+    cat.multiplexes[0].programs[0].clw_profile =
+        Some(aircheck_invariants::ClwProfile::MultiServiceSpliceFlush);
+
+    let push_clw = |recs: &mut Vec<CorpusRecord>, seq: &mut u64, pts_s: u64| {
+        for svc in 1..=6u8 {
+            recs.push(wire_rec(
+                *seq,
+                Some(3),
+                Some(VIDEO_PID),
+                Some(pts_s * 90_000 + u64::from(svc - 1) * 1_500),
+                WireEvent::Cea708Packet(Cea708Packet {
+                    sequence_number: (*seq % 4) as u8,
+                    services: vec![Cea708ServiceBlock {
+                        service_number: svc,
+                        commands: vec![Cea708Command::ClearWindows { mask: 0xFF }],
+                        raw: vec![],
+                    }],
+                    raw: vec![],
+                }),
+            ));
+            *seq += 1;
+        }
+    };
+
+    let mut recs = vec![
+        pmt_rec(0, 3, Some("TV-PG")),
+        xds_rating_rec(1, 3, 10 * 90_000, "TV-PG"),
+        // 1. Live RollUp clear at t=100s -> classified as live_rollup_clear_bursts.
+        mode_rec(2, 3, 95 * 90_000, Cea608Mode::RollUp(2), "LIVE SONG LYRIC"),
+    ];
+    let mut seq = 10u64;
+    push_clw(&mut recs, &mut seq, 100);
+    // 2. Scripted PopOn barter-pod entry at t=391s -> PaintOn at t=392s + XDS=None at t=421s (+30s).
+    recs.push(mode_rec(seq, 3, 385 * 90_000, Cea608Mode::PopOn, "Show line"));
+    seq += 1;
+    push_clw(&mut recs, &mut seq, 391);
+    recs.push(mode_rec(seq, 3, 392 * 90_000, Cea608Mode::PaintOn, "Commercial opener"));
+    seq += 1;
+    recs.push(mode_rec(seq, 3, 393 * 90_000, Cea608Mode::PopOn, "Commercial body"));
+    seq += 1;
+    recs.push(xds_rating_rec(seq, 3, 421 * 90_000, "None"));
+    seq += 1;
+    recs.push(xds_rating_rec(seq, 3, 480 * 90_000, "TV-PG"));
+    seq += 1;
+    // 3. Uncaptioned barter-pod entry at t=800s -> exact 90s later XDS=None at t=890s (0 PaintOn).
+    push_clw(&mut recs, &mut seq, 800);
+    recs.push(xds_rating_rec(seq, 3, 890 * 90_000, "None"));
+
+    let facts = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        recs,
+        false,
+    );
+    let rep = evaluate_session(
+        &facts,
+        &empty_priors(GuideSource::PsipOnly),
+        Some(&cat),
+        &AuditOptions::default(),
+    );
+    let o305 = rep.outcomes.iter().find(|o| o.invariant_id == "INV-305").unwrap();
+    assert_eq!(o305.verdict, Verdict::Pass, "barter-pod & RollUp bursts must not fail INV-305: {}", o305.summary);
+    assert_eq!(o305.evidence["live_rollup_clear_bursts"].as_array().map(Vec::len), Some(1));
+    assert_eq!(o305.evidence["barter_pod_entry_bursts"].as_array().map(Vec::len), Some(2));
+    assert_eq!(o305.evidence["mid_act_false_positives"].as_array().map(Vec::len), Some(0));
+}

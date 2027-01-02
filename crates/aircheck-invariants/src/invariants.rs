@@ -1214,10 +1214,16 @@ impl Invariant for Inv305MultiServiceClwFlush {
             {
                 continue;
             }
-            // On profiled MultiServiceSpliceFlush stations carrying XDS ratings, verify zero
-            // mid-act false positives on isolated splice-flush bursts (rapid <2s wipe trains are
-            // partitioned and preserved separately in `pf.clw_wipe_trains`).
+            // On profiled MultiServiceSpliceFlush stations carrying XDS ratings, classify every
+            // isolated burst outside `±5.0s` of XDS edges into its physical origin:
+            //   1. `live_rollup_clear_bursts`: live `RollUp` caption clear (e.g., live music/specials)
+            //   2. `barter_pod_entry_bursts`: national/syndicator barter commercial pod entry while
+            //      `XDS` stays rated (corroborated by a following `PaintOn` commercial within 20s or
+            //      an `XDS -> None` local avail at a 30s pod multiple `30..180s ± 2.5s`)
+            //   3. `mid_act_false_positives`: unexplained bursts inside rated scripted acts.
             let mut mid_act_bursts = Vec::new();
+            let mut barter_pod_entry_bursts = Vec::new();
+            let mut live_rollup_clear_bursts = Vec::new();
             if !pf.xds_ratings.is_empty() {
                 for b in &pf.multi_service_clw_bursts {
                     let active_rating = pf
@@ -1232,7 +1238,31 @@ impl Invariant for Inv305MultiServiceClwFlush {
                         .any(|xr| pts_delta_secs(xr.pts_90khz, b.pts_90khz).abs() <= 5.0);
                     if active_rating.is_some_and(|r| r != "None" && !r.is_empty()) && !near_xds_edge
                     {
-                        mid_act_bursts.push(b.rel_secs);
+                        if b.in_rollup_mode {
+                            live_rollup_clear_bursts.push(b.rel_secs);
+                        } else {
+                            let near_painton = pf.painton_pulses.iter().any(|p| {
+                                !p.is_sync_dot_wake
+                                    && (-1.0..=20.0)
+                                        .contains(&pts_delta_secs(b.pts_90khz, p.start_pts_90khz))
+                            });
+                            let precedes_local_avail_multiple = pf.xds_ratings.iter().any(|xr| {
+                                if xr.rating != "None" {
+                                    return false;
+                                }
+                                let dt = pts_delta_secs(b.pts_90khz, xr.pts_90khz);
+                                if !(27.5..=182.5).contains(&dt) {
+                                    return false;
+                                }
+                                let rem = dt % 30.0;
+                                rem <= 2.5 || (30.0 - rem) <= 2.5
+                            });
+                            if near_painton || precedes_local_avail_multiple {
+                                barter_pod_entry_bursts.push(b.rel_secs);
+                            } else {
+                                mid_act_bursts.push(b.rel_secs);
+                            }
+                        }
                     }
                 }
             }
@@ -1244,16 +1274,23 @@ impl Invariant for Inv305MultiServiceClwFlush {
             };
             let summary = if verdict == Verdict::Violated {
                 format!(
-                    "{} isolated mid-act s1..s6 CLW(0xFF) burst(s) outside XDS edges ({} isolated bursts, {} wipe_trains)",
+                    "{} isolated mid-act s1..s6 CLW(0xFF) burst(s) outside XDS/barter/live-RollUp edges ({} isolated bursts, {} barter_pod_entries, {} live_rollup_clears, {} wipe_trains)",
                     mid_act_bursts.len(),
                     pf.multi_service_clw_bursts.len(),
+                    barter_pod_entry_bursts.len(),
+                    live_rollup_clear_bursts.len(),
                     pf.clw_wipe_trains.len()
                 )
-            } else if !pf.clw_wipe_trains.is_empty() {
+            } else if !pf.clw_wipe_trains.is_empty()
+                || !barter_pod_entry_bursts.is_empty()
+                || !live_rollup_clear_bursts.is_empty()
+            {
                 format!(
-                    "isolated s1..s6 CLW(0xFF) bursts={} (mid_act_false_positives={}, wipe_trains={})",
+                    "isolated s1..s6 CLW(0xFF) bursts={} (mid_act_false_positives={}, barter_pod_entries={}, live_rollup_clears={}, wipe_trains={})",
                     pf.multi_service_clw_bursts.len(),
                     mid_act_bursts.len(),
+                    barter_pod_entry_bursts.len(),
+                    live_rollup_clear_bursts.len(),
                     pf.clw_wipe_trains.len()
                 )
             } else {
@@ -1271,6 +1308,8 @@ impl Invariant for Inv305MultiServiceClwFlush {
                 summary,
                 json!({
                     "multi_service_bursts": pf.multi_service_clw_bursts.len(),
+                    "barter_pod_entry_bursts": barter_pod_entry_bursts,
+                    "live_rollup_clear_bursts": live_rollup_clear_bursts,
                     "clw_wipe_trains": &pf.clw_wipe_trains,
                     "mid_act_false_positives": mid_act_bursts,
                     "per_service_clw_all": pf.clw_all_counts_by_service

@@ -256,6 +256,10 @@ pub struct ClwBurst {
     pub pts_90khz: u64,
     pub rel_secs: f64,
     pub services: Vec<u8>,
+    /// `true` when EIA-608 CC1 was actively in `RollUp` mode at the moment this burst started
+    /// (distinguishing live `RollUp` caption clears from scripted `PopOn` splice-flushes).
+    #[serde(default)]
+    pub in_rollup_mode: bool,
 }
 
 /// One `RollUp -> (PopOn | PaintOn)` live transition (`INV-304`).
@@ -461,7 +465,7 @@ struct ProgramAccState {
     saw_initial_rollup_phase: bool,
     pending_paintons: Vec<PendingPaintOn>,
     pending_rollup_exit: Option<(u64, Cea608Mode)>,
-    pending_clw_burst: Option<(u64, BTreeSet<u8>)>,
+    pending_clw_burst: Option<(u64, BTreeSet<u8>, bool)>,
     last_block_pts_by_svc: HashMap<u8, u64>,
     last_text_pts_by_svc: HashMap<u8, u64>,
     invalid_xds_pts: Vec<u64>,
@@ -1102,26 +1106,31 @@ impl SessionFactsAccumulator {
                                     // Flush early if `svc` already appeared in the current burst so
                                     // rapid >= 3.6 Hz (<= 280ms) wipe trains never drop bursts.
                                     let flush_prev = st.pending_clw_burst.as_ref().is_some_and(
-                                        |(b_pts, svcs)| {
+                                        |(b_pts, svcs, _)| {
                                             pts_delta_secs(*b_pts, p).abs() > 0.28
                                                 || svcs.contains(&svc)
                                         },
                                     );
                                     if flush_prev {
-                                        if let Some((b_pts, svcs)) = st.pending_clw_burst.take() {
+                                        if let Some((b_pts, svcs, in_ru)) =
+                                            st.pending_clw_burst.take()
+                                        {
                                             if (1..=6).all(|n| svcs.contains(&n)) {
                                                 let b = base.unwrap_or(b_pts);
                                                 st.facts.multi_service_clw_bursts.push(ClwBurst {
                                                     pts_90khz: b_pts,
                                                     rel_secs: pts_delta_secs(b, b_pts),
                                                     services: svcs.into_iter().collect(),
+                                                    in_rollup_mode: in_ru,
                                                 });
                                             }
                                         }
                                     }
+                                    let is_ru =
+                                        matches!(st.current_cc1_mode, Some(Cea608Mode::RollUp(_)));
                                     let entry = st
                                         .pending_clw_burst
-                                        .get_or_insert_with(|| (p, BTreeSet::new()));
+                                        .get_or_insert_with(|| (p, BTreeSet::new(), is_ru));
                                     entry.1.insert(svc);
                                 }
                             }
@@ -1230,13 +1239,14 @@ impl SessionFactsAccumulator {
                 });
             }
             // Flush trailing CLW burst.
-            if let Some((b_pts, svcs)) = st.pending_clw_burst.take() {
+            if let Some((b_pts, svcs, in_ru)) = st.pending_clw_burst.take() {
                 if (1..=6).all(|n| svcs.contains(&n)) {
                     let base = st.facts.first_pts_90khz.unwrap_or(b_pts);
                     st.facts.multi_service_clw_bursts.push(ClwBurst {
                         pts_90khz: b_pts,
                         rel_secs: pts_delta_secs(base, b_pts),
                         services: svcs.into_iter().collect(),
+                        in_rollup_mode: in_ru,
                     });
                 }
             }
