@@ -1698,6 +1698,10 @@ fn micro_blink_does_not_suppress_barter_painton_and_early_start_preserves_intro(
     recs.push(c608_mode_text_rec(&mut seq, prog, pts_at(base, 1349.5), obs(1349.5), Some(Cea608Mode::PopOn), "Barter Ad 2 body", true, false));
     recs.push(xds_rating_rec(&mut seq, prog, pts_at(base, 1400.0), obs(1400.0), "None"));
     recs.push(xds_rating_rec(&mut seq, prog, pts_at(base, 1608.0), obs(1608.0), "TV-G"));
+    // Split 2-byte CEA-608 closing credit ("Captioned" + " " + "by") at 1744.5s right before station break!
+    recs.push(c608_mode_text_rec(&mut seq, prog, pts_at(base, 1744.2), obs(1744.2), Some(Cea608Mode::PopOn), "Captioned", false, false));
+    recs.push(c608_mode_text_rec(&mut seq, prog, pts_at(base, 1744.3), obs(1744.3), None, " ", false, false));
+    recs.push(c608_mode_text_rec(&mut seq, prog, pts_at(base, 1744.5), obs(1744.5), None, "by Test Captioning", true, false));
     // Inter-show station break spanning approx_end (1753..1859s) before Spinning Wheel!
     recs.push(xds_rating_rec(&mut seq, prog, pts_at(base, 1753.0), obs(1753.0), "None"));
     recs.push(xds_rating_rec(&mut seq, prog, pts_at(base, 1859.0), obs(1859.0), "TV-G"));
@@ -1717,9 +1721,9 @@ fn micro_blink_does_not_suppress_barter_painton_and_early_start_preserves_intro(
     );
     let tw = pt.target_window.as_ref().expect("target_window resolved");
     assert!((tw.start_secs - 0.0).abs() <= 0.5, "early-start show must keep intro from 0.0s (got {})", tw.start_secs);
-    assert!((tw.end_secs - 1859.0).abs() <= 1.0, "approx_end inside station break must snap to 1859.0s (got {})", tw.end_secs);
+    assert!((tw.end_secs - 1744.5).abs() <= 1.0, "split 'Captioned by' credit must snap end to 1744.5s (got {})", tw.end_secs);
 
     let edl = format_edl(pt, true);
     assert!(!edl.starts_with("0.00\t"), "must NOT trim opening monologue: {edl}");
-    assert!(edl.contains("1753.00\t3596.00\t0\n"), "station break + trailing show must merge cleanly: {edl}");
+    assert!(edl.contains("1744.50\t3596.00\t0\n"), "closing credit + station break + trailing show must merge cleanly: {edl}");
 }

@@ -92,12 +92,6 @@ struct CaptionCue {
 }
 
 #[derive(Debug, Clone)]
-struct RowSample {
-    pts_90khz: u64,
-    row: u8,
-}
-
-#[derive(Debug, Clone)]
 struct LiveOverrunState {
     scheduled_title: String,
     scheduled_start_utc_s: i64,
@@ -146,9 +140,8 @@ struct ProgramLiveState {
     preemption_pts: Vec<(Option<u64>, PriorDisagreement, Option<String>)>,
     last_preemption_check_bucket: Option<i64>,
 
-    // Detailed caption/row history kept for offline retrospective clamping & INV-306 handoffs
+    // Detailed caption history kept for offline retrospective clamping & INV-306 handoffs
     caption_cues: Vec<CaptionCue>,
-    row_samples: Vec<RowSample>,
     service_resumes_708: Vec<(u8, u64, f64)>,
     /// Pending Service 2/3 >=60s silence resume waiting up to 2.0s for a DefineWindow
     /// (tolerating a preceding DLW/CLW frame right before DefineWindow).
@@ -1490,19 +1483,7 @@ impl BroadcastTruthEngine {
                     }
                 }
             }
-            SignalDelta::CaptionRowObserved {
-                program,
-                pts_90khz,
-                row,
-            } => {
-                if !self.config.live_streaming_mode {
-                    self.programs
-                        .entry(program)
-                        .or_default()
-                        .row_samples
-                        .push(RowSample { pts_90khz, row });
-                }
-            }
+            SignalDelta::CaptionRowObserved { .. } => {}
             SignalDelta::AfdTransitionObserved { .. } => {}
             SignalDelta::Cea708ServiceBlockObserved {
                 program,
@@ -1652,7 +1633,6 @@ fn build_program_timeline(
     let last_pts = pf.last_pts_90khz.or(origin_pts);
 
     let caption_cues: &[CaptionCue] = live.map_or(&[], |l| l.caption_cues.as_slice());
-    let row_samples: &[RowSample] = live.map_or(&[], |l| l.row_samples.as_slice());
     let service_resumes: &[(u8, u64, f64)] = live.map_or(&[], |l| l.service_resumes_708.as_slice());
 
     // 1. Preemptions (merging live-observed PTS anchors with batch-confirmed disagreements).
@@ -1896,7 +1876,6 @@ fn build_program_timeline(
         &overruns,
         &short_xds_drops,
         caption_cues,
-        row_samples,
         &to_secs,
     );
 
@@ -2948,7 +2927,6 @@ fn resolve_target_airing_window(
     overruns: &[OverrunWindow],
     short_xds_drops: &[(u64, u64)],
     caption_cues: &[CaptionCue],
-    row_samples: &[RowSample],
     to_secs: &impl Fn(u64) -> f64,
 ) -> Option<TargetAiringWindow> {
     let (start_pts, end_pts) = (origin_pts?, last_pts?);
@@ -2971,8 +2949,9 @@ fn resolve_target_airing_window(
     let session_win = session_broadcast_window_utc_s(facts, Some(priors.primary_context()));
     let session_start_utc_s = session_win.map(|(s, _)| s);
 
-    // Collect INV-306 syndicated handoff cues ("captioned by", 2-10s XDS drops, row jumps
-    // >=12 -> <=3, and actual rating-value changes — NOT routine same-rating break exits!).
+    // Collect INV-306 syndicated handoff cues (2–10s XDS drops, "captioned by" closing credits,
+    // and actual rating-value changes). Standalone row jumps (e.g. r=15 -> r=1 to avoid lower-
+    // third graphics / scoreboards inside a game show) are NOT treated as show boundaries.
     let mut handoff_cues: Vec<u64> = Vec::new();
     for &(ds, de) in short_xds_drops {
         let d = pts_delta_secs(ds, de);
@@ -2988,19 +2967,11 @@ fn resolve_target_airing_window(
                 let drop_n = rolling_txt.len() - 120;
                 rolling_txt = rolling_txt.chars().skip(drop_n).collect();
             }
-            if rolling_txt.to_ascii_lowercase().contains("captioned by") {
+            let lower = rolling_txt.to_ascii_lowercase();
+            if lower.contains("captioned by") || lower.contains("captionedby") {
                 handoff_cues.push(c.pts_90khz);
                 rolling_txt.clear();
             }
-        }
-    }
-    for pair in row_samples.windows(2) {
-        let (r0, r1) = (&pair[0], &pair[1]);
-        if r0.row >= 12
-            && r1.row <= 3
-            && (0.0..=10.0).contains(&pts_delta_secs(r0.pts_90khz, r1.pts_90khz))
-        {
-            handoff_cues.push(r1.pts_90khz);
         }
     }
     let mut last_rated_val: Option<&str> = None;

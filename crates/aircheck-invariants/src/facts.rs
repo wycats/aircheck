@@ -1462,7 +1462,7 @@ impl SessionFactsAccumulator {
                 }
 
                 if let (Some(p), Some(out)) = (pts, deltas.as_deref_mut()) {
-                    if !frame.text.trim().is_empty() || saw_eoc_cc1 {
+                    if !frame.text.is_empty() || saw_eoc_cc1 {
                         out.push(SignalDelta::CaptionTextObserved {
                             program: prog,
                             pts_90khz: p,
