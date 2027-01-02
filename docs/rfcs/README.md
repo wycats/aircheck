@@ -2,14 +2,14 @@
 
 Staged design proposals and architecture map for `aircheck`. Everyday present-tense contracts and verified ATSC 1.0 protocol facts live in [`docs/canon/`](../canon/README.md); tactical spikes and PER records live in [`docs/per/`](../per/README.md). See [`INDEX.md`](INDEX.md) for the stage-grouped listing.
 
-## Current Epic: Executable Canon Readiness & Broadcast Truth Design
+## Current Epic: Broadcast Truth Signals & Accurate Recording
 
-- **RFC 0002 (`accepted → available`):** [0002-executable-canon.md](0002-executable-canon.md) — executable invariant suite, `SchedulePriors`, station capability profiles, and daily `aircheck audit` + webhook alerting running live in production; ready for Stage 3 Readiness Steering (alongside sibling Stage 3 [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) `available → recommended` freeze).
 - **RFC 0003 (`proposal → accepted`):** [0003-broadcast-truth-signals.md](0003-broadcast-truth-signals.md) — pure sans-I/O `aircheck-truth` streaming broadcast-state engine (`TruthEvent` + `TruthTimeline` + honest `CoverageClass`) with thin `.edl` commercial-cut export (`aircheck truth`) and live sports-overrun / preemption watching (`aircheck watch`).
+- **RFC 0002 (`available → recommended`):** [0002-executable-canon.md](0002-executable-canon.md) — executable invariant suite, `SchedulePriors`, station capability profiles, and daily `aircheck audit` + webhook alerting running in production; observe multi-week drift and Active Queue behavior before freezing at Stage 4.
 
-## Recently Available
+## Settled Practice (Stage 4)
 
-- **RFC 0001 (`available`):** [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) — four-crate Rust workspace (`aircheck-wire`, `aircheck-corpus`, `aircheck-tuner`, `aircheck-cli`) running Wave-2 pixel-free ATSC 1.0 capture in production, validated across `>375M` packets in [`docs/per/0003`](../per/0003-five-tower-multi-network-audit.md) through [`docs/per/0005`](../per/0005-nye-vanc-splice-and-pbs-audit.md).
+- **RFC 0001 (`recommended`):** [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) — frozen historical rationale for `aircheck`'s pixel-free ATSC 1.0 corpus pipeline (validated across `>375M` packets in [`docs/per/0003`](../per/0003-five-tower-multi-network-audit.md)–[`docs/per/0005`](../per/0005-nye-vanc-splice-and-pbs-audit.md)); everyday contracts live in [`docs/canon/architecture.md`](../canon/architecture.md) and [`docs/canon/atsc-wire-baseline.md`](../canon/atsc-wire-baseline.md).
 
 ## Next Epic
 

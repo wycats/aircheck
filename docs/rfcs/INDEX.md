@@ -2,11 +2,11 @@
 
 > Generated listing grouped by YAML frontmatter `stage:`. Regenerate with `rfc-flow index` whenever stages change.
 
-## Available (Stage 3)
+## Recommended (Stage 4)
 
 - [0001-metadata-corpus-collector.md](0001-metadata-corpus-collector.md) — Metadata Corpus Collector
 
-## Accepted (Stage 2)
+## Available (Stage 3)
 
 - [0002-executable-canon.md](0002-executable-canon.md) — Executable Broadcast Canon & Invariant Audit
 

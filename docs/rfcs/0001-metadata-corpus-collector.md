@@ -1,5 +1,5 @@
 ---
-stage: available
+stage: recommended
 ---
 
 # RFC: Metadata Corpus Collector
