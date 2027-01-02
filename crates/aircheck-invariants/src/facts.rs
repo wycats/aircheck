@@ -243,6 +243,10 @@ pub struct AfdTransition {
 /// One `DTG1` AFD `8 -> 0 -> 8` toggle span (`INV-308`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AfdToggleSpan {
+    #[serde(default)]
+    pub start_pts_90khz: u64,
+    #[serde(default)]
+    pub end_pts_90khz: u64,
     pub start_rel_secs: f64,
     pub end_rel_secs: f64,
     pub duration_secs: f64,
@@ -488,8 +492,123 @@ struct RawTunerSample {
     seq: Option<u8>,
 }
 
+/// Typed incremental wire-signal delta emitted by `SessionFactsAccumulator::push_record_with_deltas`
+/// so streaming consumers (`aircheck-truth`) share the exact same `EIA-608`/`CEA-708`/`XDS`/`PSIP`
+/// extractors without duplicating low-level parser state.
+#[derive(Debug, Clone)]
+pub enum SignalDelta {
+    XdsRatingObserved {
+        program: u16,
+        pts_90khz: u64,
+        rating: String,
+        suggestive_dialogue: bool,
+        coarse_language: bool,
+        sexual_content: bool,
+        violence: bool,
+    },
+    XdsProgramNameObserved {
+        program: u16,
+        pts_90khz: u64,
+        name: String,
+    },
+    XdsSilenceObserved {
+        program: u16,
+        pts_90khz: Option<u64>,
+        silent_seconds: u64,
+        last_vchip_pts_90khz: Option<u64>,
+    },
+    XdsResumedObserved {
+        program: u16,
+        pts_90khz: Option<u64>,
+        silent_seconds: u64,
+        last_vchip_pts_90khz: Option<u64>,
+    },
+    PaintOnOpened {
+        program: u16,
+        pts_90khz: u64,
+    },
+    /// Emitted immediately on the `EDM` frame completing a 5-frame (`<= 250ms`) `PaintOn -> "." -> EDM`
+    /// Act-return wake pulse without waiting for a subsequent mode transition.
+    SyncDotWakeObserved {
+        program: u16,
+        start_pts_90khz: u64,
+        edm_pts_90khz: u64,
+    },
+    PaintOnClosed {
+        program: u16,
+        pulse: PaintOnPulse,
+    },
+    RollUpEntered {
+        program: u16,
+        pts_90khz: u64,
+        rows: u8,
+        from_mode: Option<Cea608Mode>,
+    },
+    RollUpExited {
+        program: u16,
+        pts_90khz: u64,
+        from_rows: u8,
+        to_mode: Cea608Mode,
+    },
+    CaptionTextObserved {
+        program: u16,
+        pts_90khz: u64,
+        mode: Option<Cea608Mode>,
+        text: String,
+        end_of_caption: bool,
+    },
+    CaptionRowObserved {
+        program: u16,
+        pts_90khz: u64,
+        row: u8,
+    },
+    ClwBurstCompleted {
+        program: u16,
+        burst: ClwBurst,
+    },
+    AfdTransitionObserved {
+        program: u16,
+        pts_90khz: u64,
+        flag: bool,
+        code: Option<u8>,
+    },
+    Cea708ServiceBlockObserved {
+        program: u16,
+        pts_90khz: u64,
+        service: u8,
+        has_define_window: bool,
+        has_text: bool,
+        prev_gap_secs: Option<f64>,
+    },
+    PsipTvctUpdated {
+        program: u16,
+        source_id: u16,
+        virtual_channel: String,
+        short_name: String,
+    },
+    PsipEitUpdated {
+        source_id: u16,
+    },
+    PsipSttObserved {
+        stt_utc_ms: i64,
+        observed_at_utc_ms: Option<i64>,
+    },
+    TunerTelemetryObserved {
+        observed_at_utc_ms: i64,
+        signal_strength: Option<u8>,
+        signal_quality: Option<u8>,
+        symbol_quality: Option<u8>,
+    },
+    RfDiscontinuityObserved {
+        program: Option<u16>,
+        pid: Option<u16>,
+        pts_90khz: Option<u64>,
+        kind: DiscontinuityKind,
+    },
+}
+
 /// Incremental `push_record` accumulator powering both offline `SessionFacts::from_records`
-/// and future streaming reuse in `RFC 0003`.
+/// and streaming reuse in `aircheck-truth` (`RFC 0003`).
 pub struct SessionFactsAccumulator {
     manifest: SessionManifest,
     total_records: u64,
@@ -522,6 +641,156 @@ impl SessionFactsAccumulator {
     }
 
     pub fn push_record(&mut self, rec: &CorpusRecord) {
+        self.push_record_inner(rec, None);
+    }
+
+    /// Pushes one `CorpusRecord` and appends typed live `SignalDelta` items to `deltas`.
+    pub fn push_record_with_deltas(&mut self, rec: &CorpusRecord, deltas: &mut Vec<SignalDelta>) {
+        self.push_record_inner(rec, Some(deltas));
+    }
+
+    pub fn manifest(&self) -> &SessionManifest {
+        &self.manifest
+    }
+
+    pub fn rf(&self) -> &RfHealthFacts {
+        &self.rf
+    }
+
+    pub fn psip(&self) -> &PsipMultiplexFacts {
+        &self.psip
+    }
+
+    pub fn observed_programs(&self) -> Vec<u16> {
+        self.programs.keys().copied().collect()
+    }
+
+    pub fn current_cc1_mode(&self, program: u16) -> Option<Cea608Mode> {
+        self.programs.get(&program).and_then(|s| s.current_cc1_mode)
+    }
+
+    pub fn video_pid(&self, program: u16) -> Option<u16> {
+        self.programs.get(&program).and_then(|s| s.facts.video_pid)
+    }
+
+    pub fn program_first_pts(&self, program: u16) -> Option<u64> {
+        self.programs
+            .get(&program)
+            .and_then(|s| s.facts.first_pts_90khz)
+    }
+
+    pub fn program_latest_pts(&self, program: u16) -> Option<u64> {
+        self.programs.get(&program).and_then(|s| s.latest_pts)
+    }
+
+    /// Returns how many seconds have elapsed since the last observed `CEA-708` block on
+    /// `(program, service)` relative to `now_pts_90khz`, or `None` if that service has never been seen.
+    pub fn active_service_silence_secs(
+        &self,
+        program: u16,
+        service: u8,
+        now_pts_90khz: u64,
+    ) -> Option<f64> {
+        let prev = self
+            .programs
+            .get(&program)?
+            .last_block_pts_by_svc
+            .get(&service)
+            .copied()?;
+        Some(pts_delta_secs(prev, now_pts_90khz).max(0.0))
+    }
+
+    /// Evaluates sustained `TunerTelemetry` step drops on all samples received so far.
+    pub fn current_tuner_rf_stats(&self) -> TunerRfStats {
+        summarize_tuner_telemetry(&self.tuner_samples)
+    }
+
+    /// Prunes long-lived per-record history vectors for continuous 24/7 streaming consumers
+    /// (`aircheck watch`), preventing unbounded memory growth and 26.5-hour 33-bit PTS
+    /// wraparound aliasing in `te_pts_by_pid`/`cg_pts_by_pid` (`INV-104`).
+    pub fn prune_streaming_history(&mut self, keep_secs: f64) {
+        let mut pid_latest_pts: BTreeMap<u16, u64> = BTreeMap::new();
+        let mut global_latest_pts: Option<u64> = None;
+
+        for st in self.programs.values_mut() {
+            let Some(now_pts) = st.latest_pts else {
+                continue;
+            };
+            global_latest_pts = Some(now_pts);
+            if let Some(vpid) = st.facts.video_pid {
+                pid_latest_pts.insert(vpid, now_pts);
+            }
+            for &apid in st.facts.audio_lang_by_pid.keys() {
+                pid_latest_pts.insert(apid, now_pts);
+            }
+            let within = |p: u64| {
+                let age = pts_delta_secs(p, now_pts);
+                age >= -60.0 && age <= keep_secs
+            };
+            st.facts.caption_text_pts.retain(|&p| within(p));
+            st.facts.painton_pulses.retain(|p| within(p.start_pts_90khz));
+            st.facts.xds_ratings.retain(|r| within(r.pts_90khz));
+            st.facts.xds_silences.retain(|s| s.pts_90khz.is_none_or(&within));
+            st.facts.xds_resumes.retain(|r| r.pts_90khz.is_none_or(&within));
+            st.facts.afd_events.retain(|a| within(a.pts_90khz));
+            st.facts.multi_service_clw_bursts.retain(|b| within(b.pts_90khz));
+            st.facts.rollup_exits.retain(|r| within(r.pts_90khz));
+            st.invalid_xds_pts.retain(|&p| within(p));
+            if st.facts.pmt_advisories.len() > 128 {
+                let drop_n = st.facts.pmt_advisories.len() - 128;
+                st.facts.pmt_advisories.drain(..drop_n);
+            }
+            if st.facts.pmt_advisory_timeline.len() > 256 {
+                let drop_n = st.facts.pmt_advisory_timeline.len() - 256;
+                st.facts.pmt_advisory_timeline.drain(..drop_n);
+            }
+            if st.facts.xds_program_names.len() > 128 {
+                let drop_n = st.facts.xds_program_names.len() - 128;
+                st.facts.xds_program_names.drain(..drop_n);
+            }
+            for sstat in st.facts.cea708_service_stats.values_mut() {
+                if sstat.block_gaps_ge_60s.len() > 128 {
+                    let drop_n = sstat.block_gaps_ge_60s.len() - 128;
+                    sstat.block_gaps_ge_60s.drain(..drop_n);
+                }
+            }
+        }
+        // Prune ALL PIDs (video, audio, PSIP) in te_pts_by_pid / cg_pts_by_pid.
+        for (&pid, pts_vec) in &mut self.rf.te_pts_by_pid {
+            if let Some(now_pts) = pid_latest_pts.get(&pid).copied().or(global_latest_pts) {
+                pts_vec.retain(|&p| {
+                    let age = pts_delta_secs(p, now_pts);
+                    age >= -60.0 && age <= keep_secs
+                });
+            }
+            if pts_vec.len() > 2048 {
+                let drop_n = pts_vec.len() - 2048;
+                pts_vec.drain(..drop_n);
+            }
+        }
+        for (&pid, pts_vec) in &mut self.rf.cg_pts_by_pid {
+            if let Some(now_pts) = pid_latest_pts.get(&pid).copied().or(global_latest_pts) {
+                pts_vec.retain(|&p| {
+                    let age = pts_delta_secs(p, now_pts);
+                    age >= -60.0 && age <= keep_secs
+                });
+            }
+            if pts_vec.len() > 2048 {
+                let drop_n = pts_vec.len() - 2048;
+                pts_vec.drain(..drop_n);
+            }
+        }
+        if self.tuner_samples.len() > 64 {
+            let drop_n = self.tuner_samples.len() - 64;
+            self.tuner_samples.drain(..drop_n);
+        }
+        if self.psip.stt_skews_ms.len() > 256 {
+            let drop_n = self.psip.stt_skews_ms.len() - 256;
+            self.psip.stt_skews_ms.drain(..drop_n);
+        }
+    }
+
+    fn push_record_inner(&mut self, rec: &CorpusRecord, mut deltas: Option<&mut Vec<SignalDelta>>) {
         self.total_records += 1;
 
         if let Some(prog) = rec.program {
@@ -558,6 +827,14 @@ impl SessionFactsAccumulator {
                     snq: *signal_quality,
                     seq: *symbol_quality,
                 });
+                if let Some(out) = deltas.as_deref_mut() {
+                    out.push(SignalDelta::TunerTelemetryObserved {
+                        observed_at_utc_ms: ts_ms,
+                        signal_strength: *signal_strength,
+                        signal_quality: *signal_quality,
+                        symbol_quality: *symbol_quality,
+                    });
+                }
             }
             CorpusEvent::SessionEnded { packets_seen, .. } => {
                 self.observed_session_ended = true;
@@ -582,6 +859,14 @@ impl SessionFactsAccumulator {
                     silent_seconds: *silent_seconds,
                     last_vchip_pts_90khz: *last_vchip_pts_90khz,
                 });
+                if let Some(out) = deltas.as_deref_mut() {
+                    out.push(SignalDelta::XdsSilenceObserved {
+                        program: *program,
+                        pts_90khz: rec.stream_time.pts_90khz,
+                        silent_seconds: *silent_seconds,
+                        last_vchip_pts_90khz: *last_vchip_pts_90khz,
+                    });
+                }
             }
             CorpusEvent::XdsResumed {
                 program,
@@ -599,8 +884,16 @@ impl SessionFactsAccumulator {
                     silent_seconds: *silent_seconds,
                     last_vchip_pts_90khz: *last_vchip_pts_90khz,
                 });
+                if let Some(out) = deltas.as_deref_mut() {
+                    out.push(SignalDelta::XdsResumedObserved {
+                        program: *program,
+                        pts_90khz: rec.stream_time.pts_90khz,
+                        silent_seconds: *silent_seconds,
+                        last_vchip_pts_90khz: *last_vchip_pts_90khz,
+                    });
+                }
             }
-            CorpusEvent::Wire(we) => self.push_wire_event(rec, we),
+            CorpusEvent::Wire(we) => self.push_wire_event(rec, we, deltas),
         }
     }
 
@@ -612,36 +905,34 @@ impl SessionFactsAccumulator {
         })
     }
 
-    fn push_wire_event(&mut self, rec: &CorpusRecord, we: &WireEvent) {
+    fn push_wire_event(
+        &mut self,
+        rec: &CorpusRecord,
+        we: &WireEvent,
+        mut deltas: Option<&mut Vec<SignalDelta>>,
+    ) {
         match we {
             WireEvent::Discontinuity { kind, .. } => {
+                let resolved_prog = rec.program.or_else(|| {
+                    rec.pid
+                        .and_then(|pid| self.program_by_pid.get(&pid).copied())
+                });
+                let resolved_pts = rec.stream_time.pts_90khz.or_else(|| {
+                    resolved_prog
+                        .and_then(|p| self.programs.get(&p))
+                        .and_then(|s| s.latest_pts)
+                });
                 match kind {
                     DiscontinuityKind::TransportError => {
                         self.rf.transport_errors += 1;
-                        if let Some(pid) = rec.pid {
-                            let pts = rec.stream_time.pts_90khz.or_else(|| {
-                                rec.program
-                                    .or_else(|| self.program_by_pid.get(&pid).copied())
-                                    .and_then(|p| self.programs.get(&p))
-                                    .and_then(|s| s.latest_pts)
-                            });
-                            if let Some(p) = pts {
-                                self.rf.te_pts_by_pid.entry(pid).or_default().push(p);
-                            }
+                        if let (Some(pid), Some(p)) = (rec.pid, resolved_pts) {
+                            self.rf.te_pts_by_pid.entry(pid).or_default().push(p);
                         }
                     }
                     DiscontinuityKind::ContinuityGap => {
                         self.rf.continuity_gaps += 1;
-                        if let Some(pid) = rec.pid {
-                            let pts = rec.stream_time.pts_90khz.or_else(|| {
-                                rec.program
-                                    .or_else(|| self.program_by_pid.get(&pid).copied())
-                                    .and_then(|p| self.programs.get(&p))
-                                    .and_then(|s| s.latest_pts)
-                            });
-                            if let Some(p) = pts {
-                                self.rf.cg_pts_by_pid.entry(pid).or_default().push(p);
-                            }
+                        if let (Some(pid), Some(p)) = (rec.pid, resolved_pts) {
+                            self.rf.cg_pts_by_pid.entry(pid).or_default().push(p);
                         }
                     }
                     DiscontinuityKind::SectionCrcError => self.rf.section_crc_errors += 1,
@@ -651,6 +942,14 @@ impl SessionFactsAccumulator {
                     DiscontinuityKind::Cea708TruncatedPacket => {
                         self.rf.cea708_truncated_packets += 1
                     }
+                }
+                if let Some(out) = deltas.as_deref_mut() {
+                    out.push(SignalDelta::RfDiscontinuityObserved {
+                        program: resolved_prog,
+                        pid: rec.pid,
+                        pts_90khz: resolved_pts,
+                        kind: *kind,
+                    });
                 }
             }
             WireEvent::PatChanged { table, .. } => {
@@ -710,11 +1009,25 @@ impl SessionFactsAccumulator {
                         self.psip.stt_skews_ms.push(obs_ms - table.utc_ms);
                     }
                 }
+                if let Some(out) = deltas.as_deref_mut() {
+                    out.push(SignalDelta::PsipSttObserved {
+                        stt_utc_ms: table.utc_ms,
+                        observed_at_utc_ms: rec.observed_at_utc_ms,
+                    });
+                }
             }
             WireEvent::PsipTvctChanged { table, .. } => {
                 self.psip.transport_stream_id = Some(table.transport_stream_id);
                 for ch in &table.channels {
                     self.psip.tvct_by_program.insert(ch.program_number, ch.clone());
+                    if let Some(out) = deltas.as_deref_mut() {
+                        out.push(SignalDelta::PsipTvctUpdated {
+                            program: ch.program_number,
+                            source_id: ch.source_id,
+                            virtual_channel: format!("{}.{}", ch.major_channel, ch.minor_channel),
+                            short_name: ch.short_name.clone(),
+                        });
+                    }
                 }
             }
             WireEvent::PsipMgtChanged { table, .. } => {
@@ -735,6 +1048,11 @@ impl SessionFactsAccumulator {
                 let map = self.psip.eit_by_source.entry(table.source_id).or_default();
                 for ev in &table.events {
                     map.insert(ev.event_id, ev.clone());
+                }
+                if let Some(out) = deltas.as_deref_mut() {
+                    out.push(SignalDelta::PsipEitUpdated {
+                        source_id: table.source_id,
+                    });
                 }
             }
             WireEvent::PsipEttChanged { table, .. } => {
@@ -773,6 +1091,14 @@ impl SessionFactsAccumulator {
                     flag: *active_format_flag,
                     code: *active_format,
                 });
+                if let Some(out) = deltas.as_deref_mut() {
+                    out.push(SignalDelta::AfdTransitionObserved {
+                        program: prog,
+                        pts_90khz: pts,
+                        flag: *active_format_flag,
+                        code: *active_format,
+                    });
+                }
             }
             WireEvent::XdsPacket(pkt) => {
                 let Some(prog) = rec.program else { return };
@@ -811,6 +1137,17 @@ impl SessionFactsAccumulator {
                             local_video_te: 0,
                             local_video_cg: 0,
                         });
+                        if let Some(out) = deltas.as_deref_mut() {
+                            out.push(SignalDelta::XdsRatingObserved {
+                                program: prog,
+                                pts_90khz: p,
+                                rating: rating.clone(),
+                                suggestive_dialogue: *suggestive_dialogue,
+                                coarse_language: *coarse_language,
+                                sexual_content: *sexual_content,
+                                violence: *violence,
+                            });
+                        }
                     }
                     XdsDecoded::MpaaRating { rating } => {
                         st.facts.xds_mpaa_ratings.push(XdsTextEvent {
@@ -825,6 +1162,13 @@ impl SessionFactsAccumulator {
                             rel_secs: rel,
                             name: name.clone(),
                         });
+                        if let Some(out) = deltas.as_deref_mut() {
+                            out.push(SignalDelta::XdsProgramNameObserved {
+                                program: prog,
+                                pts_90khz: p,
+                                name: name.clone(),
+                            });
+                        }
                     }
                     XdsDecoded::NetworkName { name } => {
                         st.facts.xds_network_names.push(XdsTextEvent {
@@ -894,10 +1238,21 @@ impl SessionFactsAccumulator {
 
                 // Process ops in exact wire order so same-frame `[EDM, PaintOn]` does not blind
                 // the subsequent 5-frame `PaintOn(".") -> EDM` sync-dot wake detector.
+                let mut saw_eoc_cc1 = false;
                 for op in &frame.ops {
                     match op {
                         Cea608Op::Pac(pac) if pac.channel == Cea608Channel::Cc1 => {
                             *st.facts.caption_rows_cc1.entry(pac.row).or_default() += 1;
+                            if let (Some(p), Some(out)) = (pts, deltas.as_deref_mut()) {
+                                out.push(SignalDelta::CaptionRowObserved {
+                                    program: prog,
+                                    pts_90khz: p,
+                                    row: pac.row,
+                                });
+                            }
+                        }
+                        Cea608Op::EndOfCaption { channel } if *channel == Cea608Channel::Cc1 => {
+                            saw_eoc_cc1 = true;
                         }
                         Cea608Op::EraseDisplayedMemory { channel }
                             if *channel == Cea608Channel::Cc1 =>
@@ -910,6 +1265,13 @@ impl SessionFactsAccumulator {
                                             if pp.text.trim() == "." {
                                                 pp.saw_edm_quickly = true;
                                                 pp.is_sync_dot_wake = true;
+                                                if let Some(out) = deltas.as_deref_mut() {
+                                                    out.push(SignalDelta::SyncDotWakeObserved {
+                                                        program: prog,
+                                                        start_pts_90khz: pp.start_pts,
+                                                        edm_pts_90khz: p,
+                                                    });
+                                                }
                                             } else if !pp.text.trim().is_empty() {
                                                 pp.saw_edm_quickly = true;
                                             }
@@ -937,6 +1299,16 @@ impl SessionFactsAccumulator {
                                         st.facts.rollup2_mid_popon_count += 1;
                                     }
                                     if let Some(p) = pts {
+                                        if !matches!(prev_mode, Some(Cea608Mode::RollUp(_))) {
+                                            if let Some(out) = deltas.as_deref_mut() {
+                                                out.push(SignalDelta::RollUpEntered {
+                                                    program: prog,
+                                                    pts_90khz: p,
+                                                    rows: *rows,
+                                                    from_mode: prev_mode,
+                                                });
+                                            }
+                                        }
                                         if st.first_rollup_pts.is_none() {
                                             st.first_rollup_pts = Some(p);
                                         }
@@ -956,7 +1328,7 @@ impl SessionFactsAccumulator {
                                         }
                                         // Close pending PaintOn pulses reverting into RollUp.
                                         for pp in st.pending_paintons.drain(..) {
-                                            st.facts.painton_pulses.push(PaintOnPulse {
+                                            let pulse = PaintOnPulse {
                                                 start_pts_90khz: pp.start_pts,
                                                 start_rel_secs: pp.start_rel_secs,
                                                 next_mode: Some(*mode),
@@ -968,7 +1340,14 @@ impl SessionFactsAccumulator {
                                                 sample_text: pp.text,
                                                 local_video_te: 0,
                                                 local_video_cg: 0,
-                                            });
+                                            };
+                                            if let Some(out) = deltas.as_deref_mut() {
+                                                out.push(SignalDelta::PaintOnClosed {
+                                                    program: prog,
+                                                    pulse: pulse.clone(),
+                                                });
+                                            }
+                                            st.facts.painton_pulses.push(pulse);
                                         }
                                     }
                                 }
@@ -984,13 +1363,21 @@ impl SessionFactsAccumulator {
                                             st.facts.c608_rollup_to_popon_handoffs += 1;
                                             st.saw_initial_rollup_phase = false;
                                         }
-                                        if matches!(prev_mode, Some(Cea608Mode::RollUp(_)))
-                                            && st.pending_rollup_exit.is_none()
-                                        {
-                                            st.pending_rollup_exit = Some((p, *mode));
+                                        if let Some(Cea608Mode::RollUp(rows)) = prev_mode {
+                                            if st.pending_rollup_exit.is_none() {
+                                                st.pending_rollup_exit = Some((p, *mode));
+                                            }
+                                            if let Some(out) = deltas.as_deref_mut() {
+                                                out.push(SignalDelta::RollUpExited {
+                                                    program: prog,
+                                                    pts_90khz: p,
+                                                    from_rows: rows,
+                                                    to_mode: *mode,
+                                                });
+                                            }
                                         }
                                         for pp in st.pending_paintons.drain(..) {
-                                            st.facts.painton_pulses.push(PaintOnPulse {
+                                            let pulse = PaintOnPulse {
                                                 start_pts_90khz: pp.start_pts,
                                                 start_rel_secs: pp.start_rel_secs,
                                                 next_mode: Some(Cea608Mode::PopOn),
@@ -1002,22 +1389,37 @@ impl SessionFactsAccumulator {
                                                 sample_text: pp.text,
                                                 local_video_te: 0,
                                                 local_video_cg: 0,
-                                            });
+                                            };
+                                            if let Some(out) = deltas.as_deref_mut() {
+                                                out.push(SignalDelta::PaintOnClosed {
+                                                    program: prog,
+                                                    pulse: pulse.clone(),
+                                                });
+                                            }
+                                            st.facts.painton_pulses.push(pulse);
                                         }
                                     }
                                 }
                                 Cea608Mode::PaintOn => {
                                     if let Some(p) = pts {
                                         let base = *st.facts.first_pts_90khz.get_or_insert(p);
-                                        if matches!(prev_mode, Some(Cea608Mode::RollUp(_)))
-                                            && st.pending_rollup_exit.is_none()
-                                        {
-                                            st.pending_rollup_exit = Some((p, *mode));
+                                        if let Some(Cea608Mode::RollUp(rows)) = prev_mode {
+                                            if st.pending_rollup_exit.is_none() {
+                                                st.pending_rollup_exit = Some((p, *mode));
+                                            }
+                                            if let Some(out) = deltas.as_deref_mut() {
+                                                out.push(SignalDelta::RollUpExited {
+                                                    program: prog,
+                                                    pts_90khz: p,
+                                                    from_rows: rows,
+                                                    to_mode: *mode,
+                                                });
+                                            }
                                         }
                                         // Close any earlier open PaintOn cue so consecutive PaintOn cues
                                         // do not accumulate text or fabricate long spans to a later PopOn.
                                         for pp in st.pending_paintons.drain(..) {
-                                            st.facts.painton_pulses.push(PaintOnPulse {
+                                            let pulse = PaintOnPulse {
                                                 start_pts_90khz: pp.start_pts,
                                                 start_rel_secs: pp.start_rel_secs,
                                                 next_mode: Some(Cea608Mode::PaintOn),
@@ -1029,7 +1431,14 @@ impl SessionFactsAccumulator {
                                                 sample_text: pp.text,
                                                 local_video_te: 0,
                                                 local_video_cg: 0,
-                                            });
+                                            };
+                                            if let Some(out) = deltas.as_deref_mut() {
+                                                out.push(SignalDelta::PaintOnClosed {
+                                                    program: prog,
+                                                    pulse: pulse.clone(),
+                                                });
+                                            }
+                                            st.facts.painton_pulses.push(pulse);
                                         }
                                         st.pending_paintons.push(PendingPaintOn {
                                             start_pts: p,
@@ -1038,11 +1447,29 @@ impl SessionFactsAccumulator {
                                             saw_edm_quickly: false,
                                             is_sync_dot_wake: false,
                                         });
+                                        if let Some(out) = deltas.as_deref_mut() {
+                                            out.push(SignalDelta::PaintOnOpened {
+                                                program: prog,
+                                                pts_90khz: p,
+                                            });
+                                        }
                                     }
                                 }
                             }
                         }
                         _ => {}
+                    }
+                }
+
+                if let (Some(p), Some(out)) = (pts, deltas.as_deref_mut()) {
+                    if !frame.text.trim().is_empty() || saw_eoc_cc1 {
+                        out.push(SignalDelta::CaptionTextObserved {
+                            program: prog,
+                            pts_90khz: p,
+                            mode: st.current_cc1_mode,
+                            text: frame.text.clone(),
+                            end_of_caption: saw_eoc_cc1,
+                        });
                     }
                 }
 
@@ -1083,9 +1510,11 @@ impl SessionFactsAccumulator {
                     stats.total_blocks += 1;
 
                     let mut has_non_ws_text = false;
+                    let mut has_define_window = false;
                     for cmd in &sv.commands {
                         match cmd {
                             Cea708Command::DefineWindow(w) if (1..=6).contains(&svc) => {
+                                has_define_window = true;
                                 st.facts.cea708_dw_total += 1;
                                 *st.facts.cea708_dw_cols.entry(w.col_count).or_default() += 1;
                                 if w.relative_positioning {
@@ -1101,37 +1530,51 @@ impl SessionFactsAccumulator {
                             Cea708Command::ClearWindows { mask } if *mask == 0xFF => {
                                 *st.facts.clw_all_counts_by_service.entry(svc).or_default() += 1;
                                 if let Some(p) = pts {
-                                    // Group s1..s6 CLW(0xFF) within 280ms into one burst (INV-305;
-                                    // covers 6 consecutive 1080i frames = 166.8ms + cadence jitter).
-                                    // Flush early if `svc` already appeared in the current burst so
-                                    // rapid >= 3.6 Hz (<= 280ms) wipe trains never drop bursts.
-                                    let flush_prev = st.pending_clw_burst.as_ref().is_some_and(
-                                        |(b_pts, svcs, _)| {
-                                            pts_delta_secs(*b_pts, p).abs() > 0.28
-                                                || svcs.contains(&svc)
-                                        },
-                                    );
-                                    if flush_prev {
-                                        if let Some((b_pts, svcs, in_ru)) =
-                                            st.pending_clw_burst.take()
-                                        {
-                                            if (1..=6).all(|n| svcs.contains(&n)) {
+                                    if (1..=6).contains(&svc) {
+                                        // Group s1..s6 CLW(0xFF) within 280ms into one burst (INV-305;
+                                        // covers 6 consecutive 1080i frames = 166.8ms + cadence jitter).
+                                        // Drop incomplete stale windows or duplicate-service restarts so
+                                        // rapid >= 3.6 Hz (<= 280ms) wipe trains never drop bursts.
+                                        let flush_prev = st.pending_clw_burst.as_ref().is_some_and(
+                                            |(b_pts, svcs, _)| {
+                                                pts_delta_secs(*b_pts, p).abs() > 0.28
+                                                    || svcs.contains(&svc)
+                                            },
+                                        );
+                                        if flush_prev {
+                                            st.pending_clw_burst = None;
+                                        }
+                                        let is_ru = matches!(
+                                            st.current_cc1_mode,
+                                            Some(Cea608Mode::RollUp(_))
+                                        );
+                                        let entry = st
+                                            .pending_clw_burst
+                                            .get_or_insert_with(|| (p, BTreeSet::new(), is_ru));
+                                        entry.1.insert(svc);
+                                        // Complete immediately once all 6 services (1..=6) have arrived
+                                        // so live consumers get 0ms latency instead of waiting for the next CLW.
+                                        if entry.1.len() == 6 {
+                                            if let Some((b_pts, svcs, in_ru)) =
+                                                st.pending_clw_burst.take()
+                                            {
                                                 let b = base.unwrap_or(b_pts);
-                                                st.facts.multi_service_clw_bursts.push(ClwBurst {
+                                                let burst = ClwBurst {
                                                     pts_90khz: b_pts,
                                                     rel_secs: pts_delta_secs(b, b_pts),
                                                     services: svcs.into_iter().collect(),
                                                     in_rollup_mode: in_ru,
-                                                });
+                                                };
+                                                if let Some(out) = deltas.as_deref_mut() {
+                                                    out.push(SignalDelta::ClwBurstCompleted {
+                                                        program: prog,
+                                                        burst: burst.clone(),
+                                                    });
+                                                }
+                                                st.facts.multi_service_clw_bursts.push(burst);
                                             }
                                         }
                                     }
-                                    let is_ru =
-                                        matches!(st.current_cc1_mode, Some(Cea608Mode::RollUp(_)));
-                                    let entry = st
-                                        .pending_clw_burst
-                                        .get_or_insert_with(|| (p, BTreeSet::new(), is_ru));
-                                    entry.1.insert(svc);
                                 }
                             }
                             Cea708Command::DeleteWindows { mask } if *mask == 0xFF => {
@@ -1146,7 +1589,7 @@ impl SessionFactsAccumulator {
 
                     // Full-block silence tracking (all blocks AND non-whitespace text blocks).
                     if let (Some(p), Some(b)) = (pts, base) {
-                        if let Some(prev) = st.last_block_pts_by_svc.insert(svc, p) {
+                        let prev_gap_secs = if let Some(prev) = st.last_block_pts_by_svc.insert(svc, p) {
                             let gap = pts_delta_secs(prev, p);
                             if gap > stats.max_block_gap_secs {
                                 stats.max_block_gap_secs = gap;
@@ -1158,7 +1601,10 @@ impl SessionFactsAccumulator {
                                     gap,
                                 ));
                             }
-                        }
+                            Some(gap)
+                        } else {
+                            None
+                        };
                         if has_non_ws_text {
                             stats.text_blocks += 1;
                             if let Some(prev) = st.last_text_pts_by_svc.insert(svc, p) {
@@ -1167,6 +1613,16 @@ impl SessionFactsAccumulator {
                                     stats.max_text_gap_secs = gap;
                                 }
                             }
+                        }
+                        if let Some(out) = deltas.as_deref_mut() {
+                            out.push(SignalDelta::Cea708ServiceBlockObserved {
+                                program: prog,
+                                pts_90khz: p,
+                                service: svc,
+                                has_define_window,
+                                has_text: has_non_ws_text,
+                                prev_gap_secs,
+                            });
                         }
                     }
                 }
@@ -1238,18 +1694,8 @@ impl SessionFactsAccumulator {
                     sustained_non_rollup_secs: pts_delta_secs(exit_pts, last_pts).max(0.0),
                 });
             }
-            // Flush trailing CLW burst.
-            if let Some((b_pts, svcs, in_ru)) = st.pending_clw_burst.take() {
-                if (1..=6).all(|n| svcs.contains(&n)) {
-                    let base = st.facts.first_pts_90khz.unwrap_or(b_pts);
-                    st.facts.multi_service_clw_bursts.push(ClwBurst {
-                        pts_90khz: b_pts,
-                        rel_secs: pts_delta_secs(base, b_pts),
-                        services: svcs.into_iter().collect(),
-                        in_rollup_mode: in_ru,
-                    });
-                }
-            }
+            // Discard any incomplete trailing CLW burst (< 6 services).
+            st.pending_clw_burst = None;
 
             // Partition synchronized s1..s6 CLW(0xFF) bursts into isolated local splice-flushes
             // vs. rapid `< 2.0s` (`>= 3` bursts) screen-wipe trains (e.g. delayed-live music specials).
@@ -1306,6 +1752,8 @@ impl SessionFactsAccumulator {
                                     && pts_delta_90khz(cp, b.pts_90khz) >= 0
                             });
                             spans.push(AfdToggleSpan {
+                                start_pts_90khz: a.pts_90khz,
+                                end_pts_90khz: b.pts_90khz,
                                 start_rel_secs: a.rel_secs,
                                 end_rel_secs: b.rel_secs,
                                 duration_secs: dur,

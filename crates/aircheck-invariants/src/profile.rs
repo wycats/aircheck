@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aircheck_wire::pts_delta_secs;
+use aircheck_wire::{TvctChannel, pts_delta_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -272,26 +272,25 @@ pub fn resolve_profiles<'a>(
     facts: &SessionFacts,
     explicit_profile_id: Option<&str>,
 ) -> ResolvedProfiles<'a> {
+    resolve_profiles_scoped(
+        catalog,
+        facts,
+        explicit_profile_id.map(|id| (None, id)),
+    )
+}
+
+/// Program-scoped variant of `resolve_profiles` supporting explicit `(target_program, profile_id)`
+/// overrides on multi-program captures as well as offline `SingleProgram` files (`target_program == None`).
+pub fn resolve_profiles_scoped<'a>(
+    catalog: Option<&'a StationProfileSet>,
+    facts: &SessionFacts,
+    explicit_override: Option<(Option<u16>, &str)>,
+) -> ResolvedProfiles<'a> {
     let Some(cat) = catalog else {
         return ResolvedProfiles::default();
     };
 
     let mut resolved = ResolvedProfiles::default();
-
-    // Explicit `--profile <ID>` override for offline SingleProgram files.
-    if let Some(target_id) = explicit_profile_id {
-        for mux in &cat.multiplexes {
-            if let Some(pp) = mux.programs.iter().find(|p| p.id == target_id) {
-                resolved.multiplex = Some(mux);
-                if let Some(&only_prog) = facts.programs.keys().next() {
-                    if facts.programs.len() == 1 {
-                        resolved.programs.insert(only_prog, pp);
-                    }
-                }
-                return resolved;
-            }
-        }
-    }
 
     let rf = facts.manifest.rf_channel;
     let tsid = facts.psip.transport_stream_id;
@@ -302,28 +301,94 @@ pub fn resolve_profiles<'a>(
         .filter(|m| m.matcher.matches(rf, tsid))
         .max_by_key(|m| m.matcher.specificity());
 
-    let Some(mux) = best_mux else {
-        return resolved;
-    };
-    resolved.multiplex = Some(mux);
+    if let Some(mux) = best_mux {
+        resolved.multiplex = Some(mux);
+        for &prog_num in facts.programs.keys() {
+            let tvct = facts.psip.tvct_by_program.get(&prog_num);
+            let source_id = tvct.map(|c| c.source_id);
+            let vch = tvct.map(|c| format!("{}.{}", c.major_channel, c.minor_channel));
+            let short = tvct.map(|c| c.short_name.as_str());
 
-    for &prog_num in facts.programs.keys() {
-        let tvct = facts.psip.tvct_by_program.get(&prog_num);
-        let source_id = tvct.map(|c| c.source_id);
-        let vch = tvct.map(|c| format!("{}.{}", c.major_channel, c.minor_channel));
-        let short = tvct.map(|c| c.short_name.as_str());
+            let best_prog = mux
+                .programs
+                .iter()
+                .filter(|p| p.matcher.matches(prog_num, source_id, vch.as_deref(), short))
+                .max_by_key(|p| p.matcher.specificity());
+            if let Some(pp) = best_prog {
+                resolved.programs.insert(prog_num, pp);
+            }
+        }
+    }
 
-        let best_prog = mux
-            .programs
-            .iter()
-            .filter(|p| p.matcher.matches(prog_num, source_id, vch.as_deref(), short))
-            .max_by_key(|p| p.matcher.specificity());
-        if let Some(pp) = best_prog {
-            resolved.programs.insert(prog_num, pp);
+    // Explicit `--profile <ID>` override (optionally scoped to one `--program <NUM>`).
+    if let Some((target_prog, target_id)) = explicit_override {
+        for mux in &cat.multiplexes {
+            if let Some(pp) = mux.programs.iter().find(|p| p.id == target_id) {
+                if resolved.multiplex.is_none() {
+                    resolved.multiplex = Some(mux);
+                }
+                match target_prog {
+                    Some(p) => {
+                        resolved.programs.insert(p, pp);
+                    }
+                    None if facts.programs.len() == 1 => {
+                        if let Some(&only_prog) = facts.programs.keys().next() {
+                            resolved.programs.insert(only_prog, pp);
+                        }
+                    }
+                    None => {}
+                }
+                break;
+            }
         }
     }
 
     resolved
+}
+
+/// Incremental single-program profile lookup for live streaming consumers (`aircheck-truth`)
+/// that do not yet hold a finalized `SessionFacts`.
+pub fn resolve_program_profile_live<'a>(
+    catalog: &'a StationProfileSet,
+    rf_channel: Option<u16>,
+    tsid: Option<u16>,
+    program_number: u16,
+    tvct: Option<&TvctChannel>,
+    explicit_override: Option<(Option<u16>, &str)>,
+    sole_program_hint: bool,
+) -> (Option<&'a MultiplexProfile>, Option<&'a ProgramProfile>) {
+    if let Some((target_prog, target_id)) = explicit_override {
+        let applies = match target_prog {
+            Some(p) => p == program_number,
+            None => sole_program_hint,
+        };
+        if applies {
+            for mux in &catalog.multiplexes {
+                if let Some(pp) = mux.programs.iter().find(|p| p.id == target_id) {
+                    return (Some(mux), Some(pp));
+                }
+            }
+        }
+    }
+
+    let best_mux = catalog
+        .multiplexes
+        .iter()
+        .filter(|m| m.matcher.matches(rf_channel, tsid))
+        .max_by_key(|m| m.matcher.specificity());
+
+    let Some(mux) = best_mux else {
+        return (None, None);
+    };
+    let source_id = tvct.map(|c| c.source_id);
+    let vch = tvct.map(|c| format!("{}.{}", c.major_channel, c.minor_channel));
+    let short = tvct.map(|c| c.short_name.as_str());
+    let best_prog = mux
+        .programs
+        .iter()
+        .filter(|p| p.matcher.matches(program_number, source_id, vch.as_deref(), short))
+        .max_by_key(|p| p.matcher.specificity());
+    (Some(mux), best_prog)
 }
 
 /// Parses a list of hex PID ranges (e.g. `["0x1d00-0x1d07", "0x1e80"]`) into a sorted `BTreeSet<u16>`.
@@ -401,10 +466,12 @@ pub fn has_explicit_none_transition(pf: &ProgramFacts) -> bool {
     })
 }
 
-/// Returns `true` when `pf` exhibits sustained in-session break-level `XdsSilence` (`SilentVanc`)
-/// rather than a single grazing show-boundary cadence pause (`<= 25s`) or an implausible
-/// multi-hour PTS-splice discontinuity artifact (`> media_duration + 120s`).
+/// Returns `true` when `pf` exhibits sustained break-level `XdsSilence` (`SilentVanc`)
+/// (`28s..=420s` commercial-pod scale) rather than a single grazing show-boundary cadence pause
+/// (`<= 25s`), an entire unrated live program (`> 420s`, e.g., a 60-minute newscast sandwiched
+/// between rated shows), or an implausible multi-hour PTS-splice discontinuity artifact.
 pub fn has_sustained_xds_silence(pf: &ProgramFacts) -> bool {
+    const MAX_SILENT_VANC_BREAK_SECS: u64 = 420;
     let has_explicit_none = has_explicit_none_transition(pf);
     let max_plausible_secs = if pf.media_duration_secs > 0.0 {
         (pf.media_duration_secs.ceil() as u64).saturating_add(120)
@@ -416,14 +483,29 @@ pub fn has_sustained_xds_silence(pf: &ProgramFacts) -> bool {
         .iter()
         .filter(|r| r.silent_seconds <= max_plausible_secs)
         .collect();
+    let break_scale_resumes: Vec<_> = plausible_resumes
+        .iter()
+        .copied()
+        .filter(|r| (28..=MAX_SILENT_VANC_BREAK_SECS).contains(&r.silent_seconds))
+        .collect();
     let plausible_silences: Vec<_> = pf
         .xds_silences
         .iter()
         .filter(|s| s.silent_seconds <= max_plausible_secs)
         .collect();
 
-    if plausible_resumes.iter().any(|r| r.silent_seconds >= 28) {
+    if !break_scale_resumes.is_empty() {
         return true;
+    }
+    // Only suppress when every plausible resume was a multi-segment unrated program (> 420s,
+    // e.g., a 60m live newscast between rated shows) AND there are no extra unmatched silences.
+    let only_long_program_silences = !plausible_resumes.is_empty()
+        && plausible_resumes
+            .iter()
+            .all(|r| r.silent_seconds > MAX_SILENT_VANC_BREAK_SECS)
+        && plausible_silences.len() <= plausible_resumes.len();
+    if only_long_program_silences {
+        return false;
     }
     if plausible_silences.len() >= 2 {
         return true;

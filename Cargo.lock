@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "aircheck-corpus",
  "aircheck-invariants",
+ "aircheck-truth",
  "aircheck-tuner",
  "aircheck-wire",
  "clap",
@@ -31,6 +32,18 @@ name = "aircheck-invariants"
 version = "0.1.0"
 dependencies = [
  "aircheck-corpus",
+ "aircheck-wire",
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aircheck-truth"
+version = "0.1.0"
+dependencies = [
+ "aircheck-corpus",
+ "aircheck-invariants",
  "aircheck-wire",
  "proptest",
  "serde",

@@ -180,6 +180,10 @@ pub struct WireDemuxer {
     video_pids: HashMap<u16, VideoPidState>,
     audio_pids: HashMap<u16, AudioPidState>,
 
+    // Initial media PTS/PCR per program (for container t = 0 EDL anchoring)
+    first_program_video_pts: HashMap<u16, u64>,
+    first_program_pcr: HashMap<u16, u64>,
+
     // Observation metadata
     saw_psip: bool,
 }
@@ -219,8 +223,36 @@ impl WireDemuxer {
             stt_anchor_interval_ms: 60_000,
             video_pids: HashMap::new(),
             audio_pids: HashMap::new(),
+            first_program_video_pts: HashMap::new(),
+            first_program_pcr: HashMap::new(),
             saw_psip: false,
         }
+    }
+
+    /// Returns each program's initial media PTS (`t = 0` container anchor), preferring
+    /// the first observed video PES PTS and falling back to the first observed PCR.
+    pub fn program_origin_pts(&self) -> std::collections::BTreeMap<u16, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        for (&prog, &pcr) in &self.first_program_pcr {
+            out.insert(prog, pcr);
+        }
+        for (&prog, &vpts) in &self.first_program_video_pts {
+            out.insert(prog, vpts);
+        }
+        out
+    }
+
+    /// Returns the latest observed `StreamTime` (PCR and video PES PTS) for `program`.
+    pub fn program_stream_time(&self, program: u16) -> StreamTime {
+        StreamTime {
+            pcr_90khz: self.program_pcr.get(&program).copied(),
+            pts_90khz: self.program_video_pts.get(&program).copied(),
+        }
+    }
+
+    /// Returns the latest observed PSIP STT UTC timestamp in milliseconds, if any.
+    pub fn latest_stt_utc_ms(&self) -> Option<i64> {
+        self.latest_stt_utc_ms
     }
 
     pub fn packets_seen(&self) -> u64 {
@@ -394,6 +426,7 @@ impl WireDemuxer {
                         | (u64::from(pkt[9]) << 1)
                         | u64::from(pkt[10] >> 7);
                     if let Some(&prog) = self.pcr_to_prog.get(&pid) {
+                        self.first_program_pcr.entry(prog).or_insert(pcr_base);
                         self.program_pcr.insert(prog, pcr_base);
                     }
                 }
@@ -710,6 +743,7 @@ impl WireDemuxer {
             };
             let prog = vs.program;
             if let Some(p) = pts_90khz {
+                self.first_program_video_pts.entry(prog).or_insert(p);
                 self.program_video_pts.insert(prog, p);
             }
             let mut pics = Vec::new();

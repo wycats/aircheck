@@ -4,6 +4,7 @@ members = [
     "crates/aircheck-wire",
     "crates/aircheck-corpus",
     "crates/aircheck-invariants",
+    "crates/aircheck-truth",
     "crates/aircheck-tuner",
     "crates/aircheck-cli",
 ]

@@ -7,7 +7,7 @@ use aircheck_corpus::SourceKind;
 use aircheck_wire::psip::GPS_EPOCH_UNIX_SECS;
 use serde::{Deserialize, Serialize};
 
-use crate::facts::SessionFacts;
+use crate::facts::{PsipMultiplexFacts, SessionFacts};
 
 pub const CONTEXT_SCHEMA_VERSION: u32 = 1;
 
@@ -404,74 +404,92 @@ impl SchedulePriors {
             if ext.is_empty() || psip.is_empty() {
                 continue;
             }
-            let mut disagree_ext = Vec::new();
-            let mut disagree_psip = Vec::new();
-            let push_unique = |vec: &mut Vec<String>, val: &str| {
-                if !vec.iter().any(|x| x == val) {
-                    vec.push(val.to_string());
-                }
-            };
-
-            if let Some((win_start, win_end)) = window {
-                let win_len = (win_end - win_start).max(1);
-                let min_pair_ov = (win_len / 2).clamp(1, 300);
-                for ea in &ext {
-                    let et = ea.title.trim();
-                    if et.is_empty() {
-                        continue;
-                    }
-                    let ea_s = ea.start_utc_s.max(win_start);
-                    let ea_e = ea.end_utc_s().min(win_end);
-                    for pa in &psip {
-                        let pt = pa.title.trim();
-                        if pt.is_empty() {
-                            continue;
-                        }
-                        let pa_s = pa.start_utc_s.max(win_start);
-                        let pa_e = pa.end_utc_s().min(win_end);
-                        let pair_ov = ea_e.min(pa_e) - ea_s.max(pa_s);
-                        if pair_ov >= min_pair_ov && !titles_compatible(et, pt) {
-                            push_unique(&mut disagree_ext, et);
-                            push_unique(&mut disagree_psip, pt);
-                        }
-                    }
-                }
-            } else {
-                let ext_titles: Vec<String> = ext
-                    .iter()
-                    .map(|a| a.title.trim().to_string())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                let psip_titles: Vec<String> = psip
-                    .iter()
-                    .map(|a| a.title.trim().to_string())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                if !ext_titles.is_empty()
-                    && !psip_titles.is_empty()
-                    && !ext_titles
-                        .iter()
-                        .any(|et| psip_titles.iter().any(|pt| titles_compatible(et, pt)))
-                {
-                    disagree_ext = ext_titles;
-                    disagree_psip = psip_titles;
-                }
-            }
-
-            if !disagree_ext.is_empty() {
-                out.push(PriorDisagreement {
-                    program: prog,
-                    summary: format!(
-                        "external EPG ({:?}) disagrees with on-wire PSIP EIT ({:?})",
-                        disagree_ext, disagree_psip
-                    ),
-                    external_titles: disagree_ext,
-                    psip_titles: disagree_psip,
-                });
+            if let Some(dis) = find_window_disagreement(prog, &ext, &psip, window) {
+                out.push(dis);
             }
         }
         out
     }
+}
+
+/// Checks whether time-overlapping external EPG and on-wire PSIP EIT airings for `program`
+/// have a material title disagreement within `window` (used both in batch `SchedulePriors`
+/// evaluation and incrementally in `aircheck-truth`).
+pub fn find_window_disagreement(
+    program: u16,
+    ext: &[&AiringPrior],
+    psip: &[&AiringPrior],
+    window: Option<(i64, i64)>,
+) -> Option<PriorDisagreement> {
+    if ext.is_empty() || psip.is_empty() {
+        return None;
+    }
+    let mut disagree_ext = Vec::new();
+    let mut disagree_psip = Vec::new();
+    let push_unique = |vec: &mut Vec<String>, val: &str| {
+        if !vec.iter().any(|x| x == val) {
+            vec.push(val.to_string());
+        }
+    };
+
+    if let Some((win_start, win_end)) = window {
+        let win_len = (win_end - win_start).max(1);
+        let min_pair_ov = (win_len / 2).clamp(1, 300);
+        for ea in ext {
+            let et = ea.title.trim();
+            if et.is_empty() {
+                continue;
+            }
+            let ea_s = ea.start_utc_s.max(win_start);
+            let ea_e = ea.end_utc_s().min(win_end);
+            for pa in psip {
+                let pt = pa.title.trim();
+                if pt.is_empty() {
+                    continue;
+                }
+                let pa_s = pa.start_utc_s.max(win_start);
+                let pa_e = pa.end_utc_s().min(win_end);
+                let pair_ov = ea_e.min(pa_e) - ea_s.max(pa_s);
+                if pair_ov >= min_pair_ov && !titles_compatible(et, pt) {
+                    push_unique(&mut disagree_ext, et);
+                    push_unique(&mut disagree_psip, pt);
+                }
+            }
+        }
+    } else {
+        let ext_titles: Vec<String> = ext
+            .iter()
+            .map(|a| a.title.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let psip_titles: Vec<String> = psip
+            .iter()
+            .map(|a| a.title.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !ext_titles.is_empty()
+            && !psip_titles.is_empty()
+            && !ext_titles
+                .iter()
+                .any(|et| psip_titles.iter().any(|pt| titles_compatible(et, pt)))
+        {
+            disagree_ext = ext_titles;
+            disagree_psip = psip_titles;
+        }
+    }
+
+    if disagree_ext.is_empty() {
+        return None;
+    }
+    Some(PriorDisagreement {
+        program,
+        summary: format!(
+            "external EPG ({:?}) disagrees with on-wire PSIP EIT ({:?})",
+            disagree_ext, disagree_psip
+        ),
+        external_titles: disagree_ext,
+        psip_titles: disagree_psip,
+    })
 }
 
 /// Checks whether two broadcast program titles describe the same program (ignoring spacing,
@@ -479,7 +497,7 @@ impl SchedulePriors {
 /// `"PBS NewsHour"`, `"CBS News"` matches `"CBS News Overnight"`, `"9-1-1"` matches
 /// `"9-1-1: Lone Star"`, and `"Action News at 6"` matches `"Action News"`, while
 /// `"Today 3rd Hour"` cleanly diverges from `"NBC Special: 138th Rose Parade"`).
-fn titles_compatible(a: &str, b: &str) -> bool {
+pub fn titles_compatible(a: &str, b: &str) -> bool {
     let strip_leading_article = |s: &str| -> String {
         let lower = s.trim().to_ascii_lowercase();
         for art in ["the ", "an ", "a "] {
@@ -534,12 +552,28 @@ fn titles_compatible(a: &str, b: &str) -> bool {
 /// Synthesizes a deterministic `GuideSource::PsipOnly` `SessionContext` directly from on-wire
 /// PSIP `TVCT`, `EIT`, `ETT`, and `STT` facts when no external `context.json` sidecar exists.
 pub fn synthesize_psip_context(facts: &SessionFacts) -> SessionContext {
-    let gps_utc_offset = facts.psip.gps_utc_offset.unwrap_or(18);
     let window = session_broadcast_window_utc_s(facts, None);
+    synthesize_psip_context_from_psip(
+        &facts.psip,
+        window,
+        facts.manifest.started_at_utc_ms,
+        facts.manifest.rf_channel,
+    )
+}
+
+/// Synthesizes a deterministic `GuideSource::PsipOnly` `SessionContext` directly from a live or
+/// completed `PsipMultiplexFacts` snapshot without requiring a finalized `SessionFacts`.
+pub fn synthesize_psip_context_from_psip(
+    psip: &PsipMultiplexFacts,
+    window: Option<(i64, i64)>,
+    started_at_utc_ms: i64,
+    rf_channel: Option<u16>,
+) -> SessionContext {
+    let gps_utc_offset = psip.gps_utc_offset.unwrap_or(18);
 
     // Index ETT descriptions by `(source_id, event_id)`.
     let mut ett_by_event: HashMap<(u16, u16), String> = HashMap::new();
-    for ett in facts.psip.ett_by_key.values() {
+    for ett in psip.ett_by_key.values() {
         if let (Some(ev_id), Some(txt)) = (ett.event_id, &ett.text) {
             let trimmed = txt.trim();
             if !trimmed.is_empty() {
@@ -551,9 +585,9 @@ pub fn synthesize_psip_context(facts: &SessionFacts) -> SessionContext {
     }
 
     let mut channels = Vec::new();
-    for (&prog, tvct) in &facts.psip.tvct_by_program {
+    for (&prog, tvct) in &psip.tvct_by_program {
         let mut airings = Vec::new();
-        if let Some(events) = facts.psip.eit_by_source.get(&tvct.source_id) {
+        if let Some(events) = psip.eit_by_source.get(&tvct.source_id) {
             let mut sorted: Vec<_> = events.values().collect();
             sorted.sort_by_key(|e| (e.start_time_gps, e.event_id));
             for ev in sorted {
@@ -596,10 +630,7 @@ pub fn synthesize_psip_context(facts: &SessionFacts) -> SessionContext {
         });
     }
 
-    let captured_at_utc_ms = facts
-        .psip
-        .min_stt_utc_ms
-        .unwrap_or(facts.manifest.started_at_utc_ms);
+    let captured_at_utc_ms = psip.min_stt_utc_ms.unwrap_or(started_at_utc_ms);
 
     SessionContext {
         schema_version: CONTEXT_SCHEMA_VERSION,
@@ -607,7 +638,7 @@ pub fn synthesize_psip_context(facts: &SessionFacts) -> SessionContext {
         guide_source: GuideSource::PsipOnly,
         provider: None,
         broadcast_start_utc_s: window.map(|(s, _)| s),
-        rf_channel: facts.manifest.rf_channel,
+        rf_channel,
         channels,
     }
 }

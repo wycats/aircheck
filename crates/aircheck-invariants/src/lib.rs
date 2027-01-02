@@ -21,11 +21,13 @@ use aircheck_corpus::{SessionManifest, read_manifest, read_records_tolerant};
 
 pub use context::{
     AiringPrior, CONTEXT_SCHEMA_VERSION, ChannelContext, GuideSource, PriorDisagreement,
-    SchedulePriors, SessionContext, synthesize_psip_context,
+    SchedulePriors, SessionContext, find_window_disagreement, session_broadcast_window_utc_s,
+    synthesize_psip_context, synthesize_psip_context_from_psip, titles_compatible,
 };
 pub use facts::{
-    ClwWipeTrain, ProgramFacts, RfHealthFacts, Scte35Fact, SessionFacts, SessionFactsAccumulator,
-    TunerRfStats, TunerStepDrop, XdsTextEvent,
+    ClwBurst, ClwWipeTrain, PaintOnPulse, ProgramFacts, PsipMultiplexFacts, RfHealthFacts,
+    RollUpExitEvent, Scte35Fact, SessionFacts, SessionFactsAccumulator, SignalDelta, TunerRfStats,
+    TunerStepDrop, XdsLivenessEvent, XdsProgramNameEvent, XdsRatingEvent, XdsTextEvent,
 };
 pub use invariants::{
     INV_202_CLEAN_CEILING_SECS, INV_202_PAIRING_WINDOW_SECS, Invariant, default_registry,
@@ -38,7 +40,7 @@ pub use profile::{
     compare_profile_drift, has_explicit_none_transition, has_rated_to_none_transition,
     has_sustained_xds_silence, infer_observed_xds_ad_bus, infer_observed_xds_archetype,
     is_program_level_native_42col, merge_candidate_profile, resolve_profiles,
-    synthesize_candidate_profile,
+    resolve_profiles_scoped, resolve_program_profile_live, synthesize_candidate_profile,
 };
 pub use report::{compute_exit_code, render_json, render_markdown};
 pub use types::{

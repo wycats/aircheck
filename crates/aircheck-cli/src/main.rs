@@ -4,6 +4,8 @@ mod common;
 mod ingest;
 mod inspect;
 mod survey;
+mod truth;
+mod watch;
 
 use std::path::PathBuf;
 
@@ -11,6 +13,7 @@ use clap::{Parser, Subcommand};
 
 use crate::audit::AuditFormat;
 use crate::capture::LiveTransport;
+use crate::truth::{MinCoverage, TruthFormat};
 
 #[derive(Parser)]
 #[command(
@@ -185,6 +188,77 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         strict: bool,
     },
+    /// Classify commercial breaks, overruns, preemptions, and target-show bounds from a corpus session or .ts file.
+    Truth {
+        /// Corpus session directory or raw MPEG-TS (.ts/.mpg) recording path.
+        source: PathBuf,
+        /// Optional local StationProfileSet JSON baseline file.
+        #[arg(long)]
+        profiles: Option<PathBuf>,
+        /// Optional explicit ProgramProfile ID (paired with --program on multi-program inputs).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional SessionContext JSON override (auto-loads <SESSION_DIR>/context.json if present).
+        #[arg(long)]
+        context: Option<PathBuf>,
+        /// Target MPEG program number (required for --format edl on multi-program inputs).
+        #[arg(long)]
+        program: Option<u16>,
+        /// Optional target program title for resolving TargetAiringWindow on padded recordings.
+        #[arg(long)]
+        target_title: Option<String>,
+        /// In --format edl, also emit cut intervals for pre-show overrun lead-in and post-show tail.
+        #[arg(long, default_value_t = false)]
+        include_non_target: bool,
+        /// Output format (json or edl).
+        #[arg(long, value_enum, default_value_t = TruthFormat::Json)]
+        format: TruthFormat,
+        /// Refuse EDL export (exit 5) when observed coverage is below this threshold.
+        #[arg(long, value_enum, default_value_t = MinCoverage::Full)]
+        min_coverage: MinCoverage,
+    },
+    /// Passively watch a live RF multiplex for sports overruns, preemptions, and regime shifts (NDJSON + webhooks).
+    Watch {
+        /// Network tuner host or base URL (e.g. http://tuner.local).
+        #[arg(long)]
+        tuner: String,
+        /// Physical RF channel number (e.g. 30).
+        #[arg(long)]
+        rf: u16,
+        /// Tuner index to use for unlocked port 65001 capture (default: 1).
+        #[arg(long, default_value_t = 1)]
+        tuner_index: u8,
+        /// Hardware PID filter (default: auto:all so sibling programs are preserved).
+        #[arg(long)]
+        filter: Option<String>,
+        /// Local UDP bind port for port 65001 capture (0 = ephemeral).
+        #[arg(long, default_value_t = 0)]
+        udp_port: u16,
+        /// Optional local StationProfileSet JSON baseline file.
+        #[arg(long)]
+        profiles: Option<PathBuf>,
+        /// Optional external EPG SessionContext JSON file.
+        #[arg(long)]
+        context: Option<PathBuf>,
+        /// Optional MPEG program filter (repeatable or comma-separated; default: all active programs).
+        #[arg(long, value_delimiter = ',')]
+        program: Vec<u16>,
+        /// Optional LAN http:// URL to POST Confidence::High schedule-shift TruthEvent JSON payloads.
+        #[arg(long)]
+        webhook: Option<String>,
+        /// Optional local hook command invoked with JSON TruthEvent on stdin.
+        #[arg(long)]
+        exec: Option<String>,
+        /// Optional corpus root directory for simultaneous hourly-rotated archival capture.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Session rotation interval in seconds when --out is set (default: 3600).
+        #[arg(long, default_value_t = 3600)]
+        rotate_secs: u64,
+        /// Automatically wait with backoff and resume on preemption or transient tuner errors.
+        #[arg(long, default_value_t = false)]
+        auto_resume: bool,
+    },
 }
 
 fn main() {
@@ -291,6 +365,57 @@ fn main() {
             allow_legacy_gop_overflow,
             strict,
         ),
+        Commands::Truth {
+            source,
+            profiles,
+            profile,
+            context,
+            program,
+            target_title,
+            include_non_target,
+            format,
+            min_coverage,
+        } => truth::run_truth(
+            source,
+            profiles,
+            profile,
+            context,
+            program,
+            target_title,
+            include_non_target,
+            format,
+            min_coverage,
+        ),
+        Commands::Watch {
+            tuner,
+            rf,
+            tuner_index,
+            filter,
+            udp_port,
+            profiles,
+            context,
+            program,
+            webhook,
+            exec,
+            out,
+            rotate_secs,
+            auto_resume,
+        } => watch::run_watch(
+            tuner,
+            rf,
+            tuner_index,
+            filter,
+            udp_port,
+            profiles,
+            context,
+            program,
+            webhook,
+            exec,
+            out,
+            rotate_secs,
+            auto_resume,
+        )
+        .map(|()| 0),
     };
     match res {
         Ok(0) => {}

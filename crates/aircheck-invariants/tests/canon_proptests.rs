@@ -2205,3 +2205,82 @@ fn inv305_distinguishes_barter_pod_entries_and_live_rollup_clears_from_mid_act_f
     assert_eq!(o305.evidence["barter_pod_entry_bursts"].as_array().map(Vec::len), Some(2));
     assert_eq!(o305.evidence["mid_act_false_positives"].as_array().map(Vec::len), Some(0));
 }
+
+#[test]
+fn b8_has_sustained_xds_silence_preserves_grazes_and_unresumed_silences_while_filtering_long_newscast() {
+    let mk_silence = |seq: u64, pts_s: u64, sil_s: u64| CorpusRecord {
+        session_id: "synth-session".to_string(),
+        seq,
+        observed_at_utc_ms: Some(1_798_700_000_000 + (pts_s * 1000) as i64),
+        byte_offset: seq * 188,
+        stream_time: StreamTime {
+            pcr_90khz: Some(pts_s * 90_000),
+            pts_90khz: Some(pts_s * 90_000),
+        },
+        stt_utc_ms: None,
+        program: Some(3),
+        pid: Some(VIDEO_PID),
+        event: CorpusEvent::XdsSilence {
+            program: 3,
+            silent_seconds: sil_s,
+            last_vchip_pts_90khz: Some(pts_s.saturating_sub(sil_s) * 90_000),
+        },
+    };
+    let mk_resume = |seq: u64, pts_s: u64, sil_s: u64| CorpusRecord {
+        session_id: "synth-session".to_string(),
+        seq,
+        observed_at_utc_ms: Some(1_798_700_000_000 + (pts_s * 1000) as i64),
+        byte_offset: seq * 188,
+        stream_time: StreamTime {
+            pcr_90khz: Some(pts_s * 90_000),
+            pts_90khz: Some(pts_s * 90_000),
+        },
+        stt_utc_ms: None,
+        program: Some(3),
+        pid: Some(VIDEO_PID),
+        event: CorpusEvent::XdsResumed {
+            program: 3,
+            silent_seconds: sil_s,
+            last_vchip_pts_90khz: Some(pts_s.saturating_sub(sil_s) * 90_000),
+        },
+    };
+
+    // Case 1: SilentVanc with 1 brief <28s graze (20s) + 1 unresumed EOF silence -> MUST stay SilentVanc!
+    let recs_graze = vec![
+        pmt_rec(0, 3, Some("TV-14")),
+        xds_rating_rec(1, 3, 10 * 90_000, "TV-14"),
+        mk_silence(2, 100, 20),
+        mk_resume(3, 100, 20),
+        mk_silence(4, 300, 30),
+        mode_rec(5, 3, 600 * 90_000, Cea608Mode::PopOn, "End"),
+    ];
+    let facts_graze = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        recs_graze,
+        false,
+    );
+    assert_eq!(
+        infer_observed_xds_ad_bus(&facts_graze.programs[&3]),
+        Some(XdsAdBusMode::SilentVanc),
+        "1 <28s graze + 1 unresumed silence must still classify as SilentVanc"
+    );
+
+    // Case 2: Single 3400s unrated-newscast silence+resume (> 420s, matched 1:1) -> NOT SilentVanc!
+    let recs_news = vec![
+        pmt_rec(0, 3, Some("TV-PG")),
+        xds_rating_rec(1, 3, 10 * 90_000, "TV-PG"),
+        mk_silence(2, 210, 30),
+        mk_resume(3, 3580, 3400),
+        xds_rating_rec(4, 3, 3580 * 90_000, "TV-14"),
+    ];
+    let facts_news = SessionFacts::from_records(
+        base_manifest(1_000_000, Some(SessionEndReason::DurationReached)),
+        recs_news,
+        false,
+    );
+    assert_eq!(
+        infer_observed_xds_ad_bus(&facts_news.programs[&3]),
+        None,
+        "single 3400s unrated newscast silence+resume must NOT classify as SilentVanc"
+    );
+}
